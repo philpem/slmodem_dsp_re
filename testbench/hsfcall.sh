@@ -25,17 +25,19 @@
 # string entirely, exactly as replay.py does, so no destination guard is or can
 # be involved.
 #
-# IT DOES NEED A REASONABLY IDLE MACHINE, and this is the one place it differs
+# IT MAY NEED A REASONABLY IDLE MACHINE, and this is the one place it differs
 # from chancall.sh.  There, both ends are self-paced over blocking sockets and
-# load cannot perturb the run.  Here HSF is the clock: its timers come from the
-# wall clock while its audio comes from its sample count, so a machine that
-# cannot keep up makes the call run SLOWER than real time and HSF's V.34
-# timeouts then expire on a call that never stalled -- a false failure
-# indistinguishable from a channel too poor to train (hsfuser's own sweep.py
-# records this).  That is why the summary prints the real-time ratio, and why a
-# run below about 0.95x must be read as VOID rather than as a no-connect.  Do
-# not run the chancall.sh control alongside it: two free-running slmodemds are
-# exactly the load that starves HSF.
+# load cannot perturb the run.  Here HSF is the clock: it paces the call on the
+# wall clock.  This used to say HSF's timers ran on the wall clock too, so that
+# a machine that could not keep up made its V.34 timeouts expire on a call that
+# never stalled.  That is out of date: hsfuser's driver clock has been the
+# sample count since its 8762498 (2026-08-17), so a slow machine now slows the
+# whole HSF side evenly.  Whether anything else here still minds (slmodemd's
+# wall-clock ring report and 1 s select timeout, the shim) has not been
+# checked, so the summary still prints the real-time ratio and a run below
+# about 0.95x is still read as VOID rather than as a no-connect.  Do not run
+# the chancall.sh control alongside it: two free-running slmodemds are the
+# load that would slow it.
 #
 set -u
 BENCH="$(cd "$(dirname "$0")" && pwd)"
