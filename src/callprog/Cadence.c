@@ -388,17 +388,19 @@ to_intervals(int fp, int t)
 static void
 select_filter(struct cadence *c, int index, int sub)
 {
-	c->sel_n_a = IIR_FILTER_COEFF;
-	c->sel_n_b = IIR_FILTER_COEFF;
 	switch (index) {
 	case 0:
 	case 2:
 		if ((unsigned)(sub - 1) <= 6) {
+			c->sel_n_a = IIR_FILTER_COEFF;
+			c->sel_n_b = IIR_FILTER_COEFF;
 			c->sel_a = Filter_350_500_a + IIR_FILTER_COEFF * (sub - 1);
 			c->sel_b = Filter_350_500_b + IIR_FILTER_COEFF * (sub - 1);
 			c->sel_scales = Filter_350_500_scales + IIR_FILTER_SCALES * (sub - 1);
 			break;
 		}
+		c->sel_n_a = IIR_FILTER_COEFF;
+		c->sel_n_b = IIR_FILTER_COEFF;
 		c->sel_a = CP_350_600_a;
 		c->sel_b = CP_350_600_b;
 		c->sel_scales = CP_350_600_scales;
@@ -407,49 +409,67 @@ select_filter(struct cadence *c, int index, int sub)
 	case 4:
 	case 5:
 		if ((unsigned)(sub - 1) <= 6) {
+			c->sel_n_a = IIR_FILTER_COEFF;
+			c->sel_n_b = IIR_FILTER_COEFF;
 			c->sel_a = Filter_100_550_a + IIR_FILTER_COEFF * (sub - 1);
 			c->sel_b = Filter_100_550_b + IIR_FILTER_COEFF * (sub - 1);
 			c->sel_scales = Filter_100_550_scales + IIR_FILTER_SCALES * (sub - 1);
 			break;
 		}
+		c->sel_n_a = IIR_FILTER_COEFF;
+		c->sel_n_b = IIR_FILTER_COEFF;
 		c->sel_a = CP_350_600_a;
 		c->sel_b = CP_350_600_b;
 		c->sel_scales = CP_350_600_scales;
 		break;
 	case 3:
 		if ((unsigned)(sub - 1) <= 6) {
+			c->sel_n_a = IIR_FILTER_COEFF;
+			c->sel_n_b = IIR_FILTER_COEFF;
 			c->sel_a = Filter_276_504_a + IIR_FILTER_COEFF * (sub - 1);
 			c->sel_b = Filter_276_504_b + IIR_FILTER_COEFF * (sub - 1);
 			c->sel_scales = Filter_276_504_scales + IIR_FILTER_SCALES * (sub - 1);
 			break;
 		}
+		c->sel_n_a = IIR_FILTER_COEFF;
+		c->sel_n_b = IIR_FILTER_COEFF;
 		c->sel_a = CP_276_504_a;
 		c->sel_b = CP_276_504_b;
 		c->sel_scales = CP_276_504_scales;
 		break;
 	case 6:
 		if ((unsigned)(sub - 1) <= 6) {
+			c->sel_n_a = IIR_FILTER_COEFF;
+			c->sel_n_b = IIR_FILTER_COEFF;
 			c->sel_a = Filter_100_550_a + IIR_FILTER_COEFF * (sub - 1);
 			c->sel_b = Filter_100_550_b + IIR_FILTER_COEFF * (sub - 1);
 			c->sel_scales = Filter_100_550_scales + IIR_FILTER_SCALES * (sub - 1);
 			break;
 		}
+		c->sel_n_a = IIR_FILTER_COEFF;
+		c->sel_n_b = IIR_FILTER_COEFF;
 		c->sel_a = CP_450_630_a;
 		c->sel_b = CP_450_630_b;
 		c->sel_scales = CP_450_630_scales;
 		break;
 	case 7:
 		if ((unsigned)(sub - 1) <= 6) {
+			c->sel_n_a = IIR_FILTER_COEFF;
+			c->sel_n_b = IIR_FILTER_COEFF;
 			c->sel_a = Filter_350_500_a + IIR_FILTER_COEFF * (sub - 1);
 			c->sel_b = Filter_350_500_b + IIR_FILTER_COEFF * (sub - 1);
 			c->sel_scales = Filter_350_500_scales + IIR_FILTER_SCALES * (sub - 1);
 			break;
 		}
+		c->sel_n_a = IIR_FILTER_COEFF;
+		c->sel_n_b = IIR_FILTER_COEFF;
 		c->sel_a = CP_100_550_a;
 		c->sel_b = CP_100_550_b;
 		c->sel_scales = CP_100_550_scales;
 		break;
 	default:
+		c->sel_n_a = IIR_FILTER_COEFF;
+		c->sel_n_b = IIR_FILTER_COEFF;
 		c->sel_a = CP_350_600_a;
 		c->sel_b = CP_350_600_b;
 		c->sel_scales = CP_350_600_scales;
@@ -517,11 +537,11 @@ cadence_create(struct cadence *c, struct cadence_setup *s, int extra,
 	 * read.  Reproduced because the harness counts parameter calls and a
 	 * missing one is a difference.
 	 */
-	(void)modem_get_param(modem, GetDialToneCallProgressFilterIndex);
+	(void)modem_get_param(c->modem, GetDialToneCallProgressFilterIndex);
 
 	{
 		short level_fix = (short)modem_get_param(
-			modem, GetDialToneDetectionThreshold);
+			c->modem, GetDialToneDetectionThreshold);
 
 		c->threshold = Get_Detection_Threshold_Table(level_fix);
 
@@ -538,7 +558,7 @@ cadence_create(struct cadence *c, struct cadence_setup *s, int extra,
 	c->looped_match = 0;
 
 	if (tone == CADENCE_TONE_BUSY) {
-		filter_index = modem_get_param(modem,
+		filter_index = modem_get_param(c->modem,
 					       GetBusyToneCallProgressFilterIndex);
 
 		/*
@@ -563,12 +583,12 @@ cadence_create(struct cadence *c, struct cadence_setup *s, int extra,
 		c->buflen = 160;
 		c->continuous = 0;
 		c->validation = 0;
-		c->max_on = modem_get_param(modem, GetMaxBusyCadenceOnTime);
-		c->min_on = modem_get_param(modem, GetMinBusyCadenceOnTime);
-		c->min_off = modem_get_param(modem, GetMinBusyCadenceOffTime);
-		c->max_off = modem_get_param(modem, GetMaxBusyCadenceOffTime);
-		c->cycles = modem_get_param(modem, GetBusyDetectionCyclesNumber);
-		c->looped_match = modem_get_param(modem,
+		c->max_on = modem_get_param(c->modem, GetMaxBusyCadenceOnTime);
+		c->min_on = modem_get_param(c->modem, GetMinBusyCadenceOnTime);
+		c->min_off = modem_get_param(c->modem, GetMinBusyCadenceOffTime);
+		c->max_off = modem_get_param(c->modem, GetMaxBusyCadenceOffTime);
+		c->cycles = modem_get_param(c->modem, GetBusyDetectionCyclesNumber);
+		c->looped_match = modem_get_param(c->modem,
 						  GetBusyToneLooseDetectionEnabled);
 
 		if (DSPLIB_DEBUG_ON())
@@ -578,7 +598,7 @@ cadence_create(struct cadence *c, struct cadence_setup *s, int extra,
 		if (!windows_are_set(c))
 			default_windows(c);
 	} else if (tone == CADENCE_TONE_CONG) {
-		filter_index = modem_get_param(modem,
+		filter_index = modem_get_param(c->modem,
 					       GetCongestionToneCallProgressFilterIndex);
 
 		/*
@@ -596,11 +616,11 @@ cadence_create(struct cadence *c, struct cadence_setup *s, int extra,
 		c->buflen = 160;
 		c->continuous = 0;
 		c->validation = 0;
-		c->max_on = modem_get_param(modem, GetMaxCongestionCadenceOnTime);
-		c->min_on = modem_get_param(modem, GetMinCongestionCadenceOnTime);
-		c->min_off = modem_get_param(modem, GetMinCongestionCadenceOffTime);
-		c->max_off = modem_get_param(modem, GetMaxCongestionCadenceOffTime);
-		c->cycles = modem_get_param(modem,
+		c->max_on = modem_get_param(c->modem, GetMaxCongestionCadenceOnTime);
+		c->min_on = modem_get_param(c->modem, GetMinCongestionCadenceOnTime);
+		c->min_off = modem_get_param(c->modem, GetMinCongestionCadenceOffTime);
+		c->max_off = modem_get_param(c->modem, GetMaxCongestionCadenceOffTime);
+		c->cycles = modem_get_param(c->modem,
 					    GetCongestionDetectionCyclesNumber);
 		if (!windows_are_set(c)) {
 			if (DSPLIB_DEBUG_VERBOSE())
@@ -611,7 +631,7 @@ cadence_create(struct cadence *c, struct cadence_setup *s, int extra,
 			default_windows(c);
 		}
 	} else if (tone == CADENCE_TONE_RING) {
-		filter_index = modem_get_param(modem,
+		filter_index = modem_get_param(c->modem,
 					       GetRingbackToneCallProgressFilterIndex);
 
 		if (DSPLIB_DEBUG_ON())
@@ -621,11 +641,11 @@ cadence_create(struct cadence *c, struct cadence_setup *s, int extra,
 		c->buflen = 160;
 		c->continuous = 0;
 		c->validation = 0;
-		c->max_on = modem_get_param(modem, GetMaxRingbackCadenceOnTime);
-		c->min_on = modem_get_param(modem, GetMinRingbackCadenceOnTime);
-		c->min_off = modem_get_param(modem, GetMinRingbackCadenceOffTime);
-		c->max_off = modem_get_param(modem, GetMaxRingbackCadenceOffTime);
-		c->cycles = modem_get_param(modem,
+		c->max_on = modem_get_param(c->modem, GetMaxRingbackCadenceOnTime);
+		c->min_on = modem_get_param(c->modem, GetMinRingbackCadenceOnTime);
+		c->min_off = modem_get_param(c->modem, GetMinRingbackCadenceOffTime);
+		c->max_off = modem_get_param(c->modem, GetMaxRingbackCadenceOffTime);
+		c->cycles = modem_get_param(c->modem,
 					    GetRingbackDetectionCyclesNumber);
 		/*
 		 * Congestion and ringback both give up if any window is zero.
@@ -645,10 +665,10 @@ cadence_create(struct cadence *c, struct cadence_setup *s, int extra,
 	} else {
 		tone = CADENCE_TONE_DIAL;
 		/* DIAL, and anything that is not 0, 2 or 3. */
-		filter_index = modem_get_param(modem,
+		filter_index = modem_get_param(c->modem,
 					       GetDialToneCallProgressFilterIndex);
-		subindex = modem_get_param(modem, GetDialToneFilterSubindex);
-		c->buflen = modem_get_param(modem,
+		subindex = modem_get_param(c->modem, GetDialToneFilterSubindex);
+		c->buflen = modem_get_param(c->modem,
 					    GetCallProgressSamplesBufferLength);
 		if (c->buflen == 0) {
 			if (DSPLIB_DEBUG_ON())
@@ -658,7 +678,7 @@ cadence_create(struct cadence *c, struct cadence_setup *s, int extra,
 			c->buflen = 666;
 		}
 		c->continuous = 1;
-		c->validation = 100 * modem_get_param(modem,
+		c->validation = 100 * modem_get_param(c->modem,
 						      GetDialToneValidationTime);
 		c->max_off = 0;
 		c->max_on = 0;

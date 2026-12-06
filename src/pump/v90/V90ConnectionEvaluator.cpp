@@ -1016,18 +1016,22 @@ V90ConnectionEvaluator::evaluatePhase4(float meanErrBefToAftUpdateRatio)
  * under an integer -- 10.0f * 2.3f is 22.99999952, which truncates to 22
  * unrounded and to 23 rounded, and the test plants exactly those two values.
  *
- * THE TWO-ARGUMENT HELPER IS BELT AND BRACES AND NOT A NECESSITY, which was
- * measured rather than assumed: `ce_frac3((float)(avePdsnr * word_b8))` was
- * compiled beside this and it computes the SAME number, because
- * FLT_EVAL_METHOD is 2 on an x87 target and neither the cast nor the
- * parameter narrows the value.  The multiply is kept inside anyway, because
- * that is the one spelling no compiler can round, and the object's own
- * factoring is not recoverable either way.  Finding F1389.
+ * BOTH ECHO LINES GO THROUGH THE TWO-ARGUMENT HELPER, AND THAT IS WHAT CARRIES
+ * THE DOUBLE.  All four echo-RRN fraction sites -- the error line at 0x3f08b
+ * and 0x3f4ed, the threshold line at 0x3f0e3 and 0x3f545 -- form the
+ * `1000.0` fraction in `double`: two load `fldl .rodata.cst8+0xd8` and two
+ * build `0x408f4000` on the stack first, where every `ce_frac3` site in the
+ * two phase evaluators loads four bytes from `.rodata.cst4`.  The threshold
+ * line therefore passes `1.0f` as the helper's absent scale, and GCC folds
+ * `threshDown * 1.0f` away, so the object's threshold line carries no multiply.
  *
- * THE THOUSAND IS A DOUBLE HERE.  0x3f08b is `fldl .rodata.cst8+0xd8`, eight
- * bytes, where `ce_frac3`'s sites in the two phase evaluators load four -- but
- * a thousand is exact in both formats and the product is formed at 80 bits, so
- * this is a difference in the source and not in the answer.
+ * SPELLING IT `ce_frac3(threshDown)` DOES NOT MATCH, and the earlier claim that
+ * the two spellings differ only in the answer was wrong at the byte level: the
+ * `1000.0f` narrows to a single-precision load and the function loses 33 bytes
+ * against the object.  `ce_frac3((float)(avePdsnr * word_b8))` is still the
+ * same NUMBER -- FLT_EVAL_METHOD is 2 on an x87 target and neither the cast nor
+ * the parameter rounds the value -- but it is not the same CODE.  Finding
+ * F1389, amended by the F12317 measurement.
  */
 static int
 ce_frac3_of(float a, float b)
@@ -1050,7 +1054,7 @@ ce_echo_rrn_debug(V90ConnectionEvaluator *ce)
 		dsplibs_debug_printf("threshold -- = %c%d.%03d\r\n",
 		    !(0.0f >= ce->threshDown) ? '+' : '-',
 		    (int)fabsf(ce->threshDown),
-		    ce_frac3(ce->threshDown));
+		    ce_frac3_of(ce->threshDown, 1.0f));
 }
 
 /*

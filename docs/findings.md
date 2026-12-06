@@ -152058,3 +152058,77 @@ sites outside one tail-merge set), or native evidence that the two sites' basic 
 separated by an aliasing access our build lacks.  The remaining -85 also includes a
 debug-block size difference (the object's cold debug blocks total ~296 bytes against ours
 ~232).  PARKED.
+
+## F12317. `V90ConnectionEvaluator::evaluateConnection`: the echo-RRN "threshold --" fraction is a DOUBLE `1000.0`; spelling it `ce_frac3(threshDown)` narrows to single precision and loses 33 bytes
+
+Lead from the frame-size genuine screen (F12315 next-discriminator; frame 0x5c matches).
+`_ZN22V90ConnectionEvaluator18evaluateConnectionEv` (src/pump/v90/V90ConnectionEvaluator.cpp:
+`ce_echo_rrn_debug`): reference 3857 / candidate 3767 (delta -90), 994 vs 947 instructions.
+
+READ.  The object's four echo-RRN fraction sites -- the `error --` line at 0x3f08b and
+0x3f4ed and the `threshold --` line at 0x3f0e3 and 0x3f545 -- all form the `1000.0`
+fraction in **double**: two load `fldl .rodata.cst8+0xd8` and two build `0x408f4000` on
+the stack (`fldl 0x20(%esp)`), where every `ce_frac3` site in the two phase evaluators
+loads four bytes from `.rodata.cst4` (`0x2f0`, `0x2f8`).  Our `ce_echo_rrn_debug` used
+`ce_frac3(ce->threshDown)` for the threshold line, whose `1000.0f` GCC 3.4.2 emits as a
+single-precision load, so the baseline object had ZERO `fldl` in the whole function.  The
+`error --` line's two-argument `ce_frac3_of` was also narrowed in the baseline (GCC unifies
+the float and double fraction computations when only one of each is present), so both echo
+lines were wrong even though only the threshold line differed textually.
+
+TEST (`tools/toolchain/variant_run.py`, spec scratch/conn_eval/spec.json; control md5
+`25f9aea991444aada6477b8370f24f02` reproduced).  V1 = threshold line
+`ce_frac3(ce->threshDown)` -> `ce_frac3_of(ce->threshDown, 1.0f)`.  Result: delta
+**-90 -> -57** (+33 bytes, 947 -> 959 instructions), the four `fldl` sites restored
+(0x17d8/0x1c1e `fldl .rodata.cst8`, 0x189a/0x1ce1 `fldl 0x20(%esp)`), and no ripple:
+`evaluatePhase3`/`evaluatePhase4`/`evaluateMeanErrorStdPhase3` unchanged (their `ce_frac3`
+sites still load `.rodata.cst4`), and every other symbol in the TU is byte-identical.  V4
+(a dedicated one-argument double helper) produces the byte-identical object; V3 (moving the
+constant in `ce_frac3`) repairs `evaluatePhase3` (-34 -> -6) but overshoots `evaluatePhase4`
+(-22 -> +18), confirming the float constant is source-visible and must stay in the phase
+evaluators.
+
+DISPOSITION: recovered partial, **attributed** to the double `1000.0` (native witness: the
+object's `fldl`), kept.  The residual -57 is register-transport / x87 stack-shuffle
+(`fxch` 27 vs 5, `fsubp`/`fsubr` operand order, `fmulp` vs `fmuls` constant folding,
+`fcomps` vs `fcompp`), which is allocation-bound; it is PARKED, not part of this recovery.
+The period differential passes (`make period T="t_v90conneval t_v90connevalnan"`,
+2 passed / 0 failed).
+
+## F12318. `cadence_create`: the 25 `modem_get_param` calls take the `c->modem` field, and `select_filter` writes `sel_n_a`/`sel_n_b` in every arm -- two statement differences inside a residual F12194 had attributed to allocation
+
+Lead from the frame-size genuine screen (F12315 next-discriminator; frame 0x5c matches).
+`cadence_create` (src/callprog/Cadence.c:481): reference 2994 / candidate 2771 (delta -223),
+644 vs 606 instructions, longest run 42/644.
+
+READ, two genuine differences:
+
+1. The 25 `modem_get_param(...)` calls in `cadence_create` pass the FIELD `c->modem`, not the
+`modem` parameter.  The object reloads `0x2d8(%ebx)` once per call (25 loads; the first, before
+any call, is redundant for a live local -- decisive that the argument is the struct field),
+where the baseline pushes the parameter register.  The same idiom is already in `match_tolerance`
+(Cadence.c:64).  `c->modem` is assigned from `modem` at Cadence.c:510 before any use (field
+`void *modem` at +0x2d8, include/dsplib/cadence.h:214), so the two spellings name the same
+pointer and the change is tie-safe.
+
+2. `select_filter` (Cadence.c:388) hoists `c->sel_n_a = c->sel_n_b = IIR_FILTER_COEFF;` above
+the `switch`; the object writes both in EVERY arm (14 `mov $0xc`, 7 stores each to +0x280/+0x284).
+GCC 3.4.2 has no store-sinking pass (`gcse.c` hoists only), so this is the source shape; the
+reconstruction's arms fold to the object's seven distinct `{n_a,n_b,a,b,scales}` blocks, and
+per-case-top placement would give six, so per-arm is forced.
+
+MEASURED (`tools/toolchain/variant_run.py`; control `8ffdb7cb` reproduced): V1 (`c->modem`
+alone) -223 -> -123 (618 insns, run 42 -> 61, symdiff 86 -> 50); V2 (per-arm `sel_n` alone)
+-223 -> -99 (629, run 61); V12/V3 (both) **-223 -> +17** (3011 vs 2994), 642 vs 644 instructions,
+longest run 61/644, symdiff 26; the clean edit set compiles to the same object (`bd8a67dd`).
+
+WHOLE-TU: only `cadence_create` moves; `cadence_delete`/`cadence_reset` stay EXACT and
+`cadence_progress` is unchanged (-26).  Period differential 404 passed / 0 failed.
+
+RESIDUAL: +17 (the candidate is 17 bytes LARGER than the object), multiset only-ref 13 /
+only-ours 11 -- encoding only: six `lea 0x0(%ebp,%ebp,{2,4})` (4 bytes) where the object uses
+`lea (%edi,%edi,{2,4})` (3 bytes; EDI permits mod=00), plus NOP padding, spill transport and
+case-body block order.  No missing statement remains.  Allocator-bound; PARKED.
+
+CORRECTION to F12194, which called the -223 residual a CFG block-order/allocation difference:
+it contained two genuine statement differences, both recovered here.
