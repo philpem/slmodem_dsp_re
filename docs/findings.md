@@ -152026,3 +152026,35 @@ Collateral: none (the experiment changed exactly one symbol, `v17rx_create`).
 NEXT DISCRIMINATOR (lane): `V34GiveINFO0dBits` -- its canonical multiset has
 `only-ours 0` (a strict subset) and the four-term `ok` conjunction is tested
 32/16/16-bit by the reference against our widths.
+
+## F12316. `V34GiveINFO0dBits`: the object emits the four-term `is_short` predicate TWICE (once per variant path); our build tail-merges the copies and the natural restructure is inert
+
+Lead from the frame-size genuine screen (F12315 next-discriminator).  `V34GiveINFO0dBits`
+(src/pump/v34/v34info.c:372): reference 758 / candidate 673 (delta -85), 188 vs 170
+instructions, longest run 70/188.
+
+READ.  The function's tail computes `ok = local_v92 && remote_v92 && local_short &&
+remote_short` (fields at +0xabc6 / +0xabc8 / +0xabca, `is_short` +0xabcc, per
+include/dsplib/v34fsk.h:1291-1294).  The OBJECT emits the predicate as TWO conjunctions:
+site A (variant != 0, 0x81bc: `remote_v92 = v[27]`, `remote_short = v[26]`) and site B
+(variant == 0, 0x8323: `remote_v92 = v[26]`, `remote_short = v[27]`), each with its own
+`v[]` load and its own `mov $1`, sharing only the final `jne`/`jmp` tail (0x8361 / 0x834d
+-> 0x836b).  The two sites are separated by COLD debug-print blocks (0x8202, 0x8258, 0x8286,
+the ten-argument 0x82b8), which is why the original's copy survived.  OUR build CSEs the
+two `v[]` loads into one register pair (`mov eax,[ebx+0x6c]` / `mov ecx,[ebx+0x68]`) and
+merges the four tests into a single sequence, which is the -85.
+
+TEST (`tools/toolchain/variant_run.py`, spec scratch/v34info0/spec.json; control md5
+`ed39101b3170cc8c492b8e7712fc78af` reproduced).  V1 moved both the `obj->remote_v92`
+store AND the whole nested-if predicate INSIDE each variant branch -- the derived shape
+that would force the duplication.  Result: delta **-85 UNCHANGED**, 170 instructions,
+longest run 70 -> 67/188, symdiff 18 -- GCC normalised it straight back to the merged form.
+
+DISPOSITION: typed negative, **sampled and inert** (the predicate-in-each-branch
+restructure).  The duplication is not reachable from the natural source shape; it is a
+cold-block / tail-merge artifact of the original's block placement.  Reopen only with the
+pass-level reason our build merges the two sites (a dump showing the original's conjunction
+sites outside one tail-merge set), or native evidence that the two sites' basic blocks are
+separated by an aliasing access our build lacks.  The remaining -85 also includes a
+debug-block size difference (the object's cold debug blocks total ~296 bytes against ours
+~232).  PARKED.
