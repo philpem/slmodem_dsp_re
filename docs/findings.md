@@ -152132,3 +152132,53 @@ case-body block order.  No missing statement remains.  Allocator-bound; PARKED.
 
 CORRECTION to F12194, which called the -223 residual a CFG block-order/allocation difference:
 it contained two genuine statement differences, both recovered here.
+
+## F12319. `VPcmV34Progress`: the input-history loop is written out at THREE call sites, not shared through a `goto` tail
+
+Agent investigation (report scratch/vpcmv34/report.md, patch vpcmv34-hist-inline.patch),
+independently validated.  The reconstruction had collapsed the input-history conversion
+loop into one shared tail reached by `goto hist_from_in`; the object carries the loop
+THREE times.
+
+NATIVE WITNESS: the `(float)->short` store into the history ring (`fistps 0x2f58(...)`)
+appears once per copy -- the object at four sites (0xb8f4 case 7, 0xb9de case 5, 0xbb5c
+case 4, 0xc5bb the case-2 loop); our baseline at two (0x3e5b the shared tail, 0x4312 case 2).
+
+MECHANISM: multi-predecessor block duplication (`copy_bb_p` bb-reorder.c:1000,
+`tracer.c:274`, gated on `cfg_layout_can_duplicate_bb_p` cfglayout.c:883) reads the CFG
+and frequencies, not the `goto` spelling; the unchanged shared loop (three predecessors
+plus a backedge) compiles to ONE copy, so the object's three copies must be three source
+sites.
+
+MEASURED (`tools/toolchain/variant_run.py`; control md5 1eb7c049 reproduced): V1 (the loop
+inlined at cases 4/5/7) = -349 -> **-105**, 1541 insns (md5 ca11f906) -- +244 bytes / +56
+insns, exactly two loop bodies; V2 (`0.5f` operand order) = -349, inert.  Only
+`VPcmV34Progress` changes in the TU (its other 55 symbols byte-identical); focused
+differential t_vpcmrun/t_vpcmrunpcm/t_vpcmqcline/t_v90rundemod/t_v34diag/t_vpcmguard =
+6 passed / 0 failed.
+
+RESIDUAL -105 / 40 insns: allocation/ISel-bound (`inc` vs `lea` on idx+1, comparison
+polarity, spills; the object tail-shares three `VPcmV34InitrateRetrain` calls).  PARKED.
+
+## F12320. `receiver`: the retrain-detector range test is TWO signed compares in the object, not one folded range test
+
+Agent investigation (report scratch/receiver/report.md, patch receiver_nestedif.patch),
+independently validated.  Our `if (n + 0x78 <= 0 && n + 0x84 > 0)` is folded by
+`fold_range_test` (fold-const.c:3730, reached from fold's TRUTH_ANDIF_EXPR case at
+:7003->:7075) into ONE unsigned range test; the object keeps TWO signed compares
+(0x5c0e3 / 0x5cdb5) -- nested `if`s.  Splitting the `&&`: -74 -> **-61**, 983 -> 986
+instructions; the emitted two-compare sequence matches the object instruction for
+instruction, and the rewrite is behaviour-preserving (`b` has no side effects).
+
+WHOLE-TU: only `receiver` changes (the TU's other symbols unchanged).
+
+FOLLOW-UP (F2802, not landed): `rxvect4` is defined in V34RX.c but the object's `.rodata`
+order (vect16 @0x5320, rxvect4 @0x5360, vect4 @0x5370) places the definition in
+V34hshak.c.  With the definition visible our build folds the constant-index uses to
+immediates and if-converts the ternary to `sbb`; an extern-only view gives the object's
+six `R_386_32 rxvect4` loads (refs 2->6, `sbb` 1->0, symdiff 117->99).  The move is a
+coupled two-TU change (it adds a `.rodata` global to V34hshak.c) and receiver's residual
+stays allocation-bound afterwards, so it is left as a separate F2802 item.
+
+RESIDUAL -63: allocation/fold-bound (`sar`<->`shr $0x10`, `movswl`<->`movzwl`,
+`shr`<->`sar $0x5`, history-ring addressing, branch polarity); PARKED.

@@ -1408,7 +1408,8 @@ receiver(void *objp)
 		} else {
 			short n = rx->rtncount;
 
-			if (n + 0x78 <= 0 && n + 0x84 > 0) {
+			if (n + 0x78 <= 0)
+			if (n + 0x84 > 0) {
 				rx->flags |= V34_RX_FLAG_RENEG;
 				if (DSPLIB_DEBUG_ON()) {
 					dsplibs_debug_printf(

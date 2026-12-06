@@ -5297,7 +5297,16 @@ VPcmV34Progress(void *objp, float *in, float *out, int nin, int *rxbits,
 			obj->status = 0;
 			eng->progress = 0;
 		}
-		goto hist_from_in;
+		for (i = 0; i < n; i++) {
+			int idx = obj->hist2_idx;
+
+			obj->hist_2f58[idx] = (short)in[i];
+			if ((unsigned short)(idx + 1) <= PROG_HIST_LAST)
+				obj->hist2_idx = (short)(idx + 1);
+			else
+				obj->hist2_idx = 0;
+		}
+		goto reload;
 
 	/* --- 5: waiting for the user --------------------------------- */
 	case 5:
@@ -5313,7 +5322,16 @@ VPcmV34Progress(void *objp, float *in, float *out, int nin, int *rxbits,
 		*nrx = 0;
 		eng->progress = 0xc;
 		*nbits = 0;
-		goto hist_from_in;
+		for (i = 0; i < n; i++) {
+			int idx = obj->hist2_idx;
+
+			obj->hist_2f58[idx] = (short)in[i];
+			if ((unsigned short)(idx + 1) <= PROG_HIST_LAST)
+				obj->hist2_idx = (short)(idx + 1);
+			else
+				obj->hist2_idx = 0;
+		}
+		goto reload;
 
 	/* --- 6: the reconnect delay, which falls into 7 --------------- */
 	case 6:
@@ -5392,7 +5410,16 @@ VPcmV34Progress(void *objp, float *in, float *out, int nin, int *rxbits,
 			eng->progress = 0xf;
 			obj->status = 9;
 		}
-		goto hist_from_in;
+		for (i = 0; i < n; i++) {
+			int idx = obj->hist2_idx;
+
+			obj->hist_2f58[idx] = (short)in[i];
+			if ((unsigned short)(idx + 1) <= PROG_HIST_LAST)
+				obj->hist2_idx = (short)(idx + 1);
+			else
+				obj->hist2_idx = 0;
+		}
+		goto reload;
 
 	/* --- 8: waiting out the minimum reconnect delay --------------- */
 	case 8:
@@ -5438,17 +5465,7 @@ VPcmV34Progress(void *objp, float *in, float *out, int nin, int *rxbits,
 		goto done;
 	}
 
-hist_from_in:
-	for (i = 0; i < n; i++) {
-		int idx = obj->hist2_idx;
-
-		obj->hist_2f58[idx] = (short)in[i];
-		if ((unsigned short)(idx + 1) <= PROG_HIST_LAST)
-			obj->hist2_idx = (short)(idx + 1);
-		else
-			obj->hist2_idx = 0;
-	}
-	goto reload;
+/* hist_from_in inlined at cases 4, 5 and 7 above */
 
 wrongstate:
 	if (DSPLIB_DEBUG_ON()) {
