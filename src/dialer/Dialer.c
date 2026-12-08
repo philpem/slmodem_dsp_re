@@ -987,7 +987,18 @@ void
 DialerAbort(struct dialer *d)
 {
 	/* Native JA sends an out-of-range state to the diagnostic-only arm. */
-	if ((unsigned int)d->progress_state <= 10u) {
+	switch (d->progress_state) {
+	case DIALER_INITIAL_STATE:
+	case 1:
+	case 2:
+	case 3:
+	case 4:
+	case DIALER_WAIT_FOR_DIALTONE_STATE:
+	case DIALER_WAIT_FOR_SILENCE_STATE:
+	case DIALER_WAIT_FOR_BONGTONE_STATE:
+	case DIALER_CALLING_TONE_STATE:
+	case DIALER_END_PARTIALLY_STATE:
+	case DIALER_END_STATE:
 		/*
 		 * Written as one condition rather than two early returns, which is
 		 * what it was until the call sites were restored.  Behaviour is
@@ -1010,8 +1021,10 @@ DialerAbort(struct dialer *d)
 		/* A tail call in the object -- `jmp` at 0x7be11, not `call`. */
 		if (DSPLIB_DEBUG_ON())
 			dsplibs_debug_printf("Dialer was aborted.\n");
-	} else {
+		return;
+	default:
 		if (DSPLIB_DEBUG_ON())
 			dsplibs_debug_printf("Dialer was aborted - error. \n");
+		break;
 	}
 }

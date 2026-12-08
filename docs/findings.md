@@ -152231,3 +152231,22 @@ register-transport artefacts -- no source-statement promotion remains in that ti
 with a named new discriminator (a dump showing the pass predicate's input differing, or native
 evidence of a statement the object has and we do not).  Census unchanged at 1,262 EXACT / 34 REGALLOC
 / 555 NONMATCH / 1 UNRESOLVED.
+
+## F12322. `DialerAbort`: the valid-state guard is a `switch` with an explicit valid arm returning, not a `<= 10` range test -- a REGALLOC promotion
+
+Escalation-round lead (owner-authorised).  `DialerAbort` (src/dialer/Dialer.c:987): the
+reconstruction used `if ((unsigned int)d->progress_state <= 10u) { <valid> } else { <error> }`;
+the object instead tests the state with a `switch` whose VALID arm RETURNS and whose `default`
+(error) arm BREAKS to the diagnostic call.  A trace of Gentoo GCC 3.4.2-r2 shows the discriminator:
+both calls have an eligible exit edge, but only the ERROR call fails the end-of-block check, so the
+valid side emits a tail `jmp` (0x7be11) while the error side is a `call` followed by `return`.
+
+RESULT: `DialerAbort` NONMATCH -> **REGALLOC** (reference 145 / candidate 145, delta +0, longest
+contiguous run 39/39 = 100.0%, 39 instructions).  VERIFIED with the COMMITTED grader, independently
+of the tooling lane's in-flight `byteident.py` edits: `PYTHONPATH=tools/toolchain
+byteident.py --why DialerAbort` = REGALLOC across the single defining copy.  The other five
+`src/dialer/Dialer.c` functions are byte-identical to the control.
+
+CENSUS: 1,262 EXACT / **35 REGALLOC (+1)** / **554 NONMATCH (-1)** / **1,297 matched (+1)** /
+1 UNRESOLVED -- the first GRADE promotion of the session (all earlier recoveries were SIZE-delta
+partials).  `make period T=t_dialer J=5` = 25,680 checks passed including 1,041 for DialerAbort.
