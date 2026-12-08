@@ -152182,3 +152182,52 @@ stays allocation-bound afterwards, so it is left as a separate F2802 item.
 
 RESIDUAL -63: allocation/fold-bound (`sar`<->`shr $0x10`, `movswl`<->`movzwl`,
 `shr`<->`sar $0x5`, history-ring addressing, branch polarity); PARKED.
+
+## F12321. Near-exact tier and the remaining frame-size genuine candidates are artefacts, not source statements (near-closure + serrint lanes)
+
+Two delegated screens found no EXACT/REGALLOC promotion; every row is a typed negative with the
+mechanism and a reopen condition.  No source change.
+
+NEAR-EXACT TIER (`scratch/near/report.md`; `screen.py` abstracts GP register identity so pure
+renaming/scheduling cancels; every row corroborated with `byteident.py --why`).  Residual classes:
+- Cross-jump / tail-merge (`cfgcleanup.c:1060/1443/1627`): `V90Modem::reset` (+2 extra `xor`),
+  `V90MP::PrintBase2` (+2 extra `shr`), `voice_rx`, `v17tx/v17rx_create` (F12315), `porcessFirstStudy`.
+- Reload / load-fold (F12277): `V92Phase4Modulator::generateCPu`/`generateSUVu`, `FPM_log10`,
+  `RxNextStateV21`.
+- Frame / scheduling: `V90ConstellationDesigner::process` (`--why` shows a NON-REGISTER OPERAND
+  `0x90` vs `0x64` esp), `V32OrgNextState`, `settxlevel`, `hanning<float>`.
+- Register transport: `TxHdxIdleV21`.
+- APPARATUS NOTE: `FindCorrelation` is a pure renaming the byteident proof cannot certify -- the whole
+  body is an `eax`<->`edx` swap under which `cmp ebp,edx; jbe` == `cmp eax,ebp; jae` (USE CONFLICT
+  rejection).  A proof-detector question, not a reconstruction edit.
+
+CARRIED TO VARIANTS (controls reproduced):
+- `TxNextStateV21` (src/fax/V21t_prc.c:110, +3): exactly one extra reload of `tx->hdx` in the default
+  debug block.  Five variants: `hdx->state` removes the reload but degrades the entry to `movzx;movsx`
+  (the F12277 load-fold, -26); no-local-state forms are inert; dropping the debug-block
+  `hdx = tx->hdx;` reassignments is worse (+12/+14) because it forces the object's post-call reloads.
+  NONMATCH.
+- `porcessFirstStudy` (+16): the object writes `byte_280c[phase]` per arm, ours merges to one store;
+  two restructure variants are byte-identical to baseline (inert) -- the REVERSE of the F12318
+  per-arm-store lever, not fixable from source.  NONMATCH.
+
+REMAINING FRAME-SIZE GENUINE CANDIDATES (`scratch/serrint/report.md`):
+- `modem_serrint` (-72): the -18 insns are bb-reorder trace duplication (`copy_bb_p`
+  bb-reorder.c:1000 -> `cfg_layout_duplicate_bb`, gated on `cfg_layout_can_duplicate_bb_p`
+  cfglayout.c:883) plus extra spilling; four variants (control `df1b536d` reproduced), all rejected --
+  the byte delta tracks emitted instruction count only and the aligned run never beats baseline
+  212/377.  V4 (the F12319 "duplicate the block at both source sites" reading) moved bytes (-14) but
+  NOT the run -- a SCOPED FALSIFICATION of F12319's source-site reading for this function: the
+  object's copied blocks are trace duplication, not source sites.
+- `porcessSecondStudy` (-64): the object keeps the canonical phase loop with incremental counters
+  (`incb 0x4b; cmpb $0x5; jbe; incl 0x20`) where ours reverses it and recomputes `phase*128`
+  (`loop.c:436` / `strength_reduce:291`).  V2 (`short phase`) is unsupported (the object compares
+  `cmpb`) -> unattributed, rejected.
+- Also typed: `CID_process` (a volatile/DSE-kept dead init store), `DialerAbort` (sibling-call
+  asymmetry, mechanism unnamed, parked).
+
+CONCLUSION: the near-exact residue is cross-jumping, reload load-fold, frame/scheduling and
+register-transport artefacts -- no source-statement promotion remains in that tier.  Reopen a row only
+with a named new discriminator (a dump showing the pass predicate's input differing, or native
+evidence of a statement the object has and we do not).  Census unchanged at 1,262 EXACT / 34 REGALLOC
+/ 555 NONMATCH / 1 UNRESOLVED.
