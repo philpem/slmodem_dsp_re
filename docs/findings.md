@@ -152296,3 +152296,31 @@ is NOT independently checked (pre-existing -- a whole-function swap that moves a
 conservative (partial flag writers are treated as transparent -> false negatives, never false
 accepts); branch-target normalisation is positional (`loop`/`jcxz`/local `call`s are not normalised);
 only the immediately following branch consumes a commuted comparison.
+
+## F12324. Independent evidence review of the session (2026-12-08): the DialerAbort and FindCorrelation promotions and the mechanism-attributed partials are all SUPPORTED
+
+The review (read-only, deliverable `scratch/review/report.md`) reproduced every grade,
+control and gate from the objects rather than accepting the narrative:
+
+- `DialerAbort` NONMATCH -> REGALLOC: the switch cases 0..10 exactly match the former
+  `<= 10u` against the single home of the state enum (include/dsplib/dialer.h:191-197),
+  and the `default:` arm is the former error arm; `--why DialerAbort` = REGALLOC, 145/145,
+  +0; disassembly confirms the native `e9` (tail jmp) valid arm vs `e8` (call) error arm.
+  The five other `src/dialer/Dialer.c` symbols are byte-identical pre vs post.
+- `FindCorrelation` NONMATCH -> REGALLOC (F12323): the snapshot diff moves exactly one
+  symbol, no EXACT loss, `--ratchet` exit 0.  Both exit blocks load the return via an
+  identical `mov 0x8(%esp),%eax`, so the `eax`<->`edx` permutation does NOT move the return
+  value.  SOUNDNESS: `--self-test` 48/3/59 cases, 0 failures, and the review directly
+  probed the soundness-critical cases -- the TWO-BRANCH range test (second branch reading
+  swapped flags) is correctly REFUSED by the flag-liveness gate, live flags into `setb`
+  refused, non-mirror `ja`/`jg` refused, and the `test` commute (identical flags) accepted;
+  `_MIRROR_CMP` correctly excludes the antisymmetric OF/SF/PF branches.  The
+  ABI-return-register limitation is real and documented but does not bite this function.
+- SIZE partials F12312-F12321: all carry explicit mechanism statements with quoted GCC
+  pass locations and falsifiers/typed negatives; `make phase` at HEAD = 404 passed, 0 failed.
+
+Reproduction (all exit 0): `byteident.py --self-test`; `--why DialerAbort`;
+`--why FindCorrelation`; `--ratchet`; `make phase`.
+
+DISPOSITION: the session's claims stand.  The reconstruction sign-off assessment is
+docs/reconstruction-signoff.md.
