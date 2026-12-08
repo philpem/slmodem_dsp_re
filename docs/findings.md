@@ -152250,3 +152250,49 @@ byteident.py --why DialerAbort` = REGALLOC across the single defining copy.  The
 CENSUS: 1,262 EXACT / **35 REGALLOC (+1)** / **554 NONMATCH (-1)** / **1,297 matched (+1)** /
 1 UNRESOLVED -- the first GRADE promotion of the session (all earlier recoveries were SIZE-delta
 partials).  `make period T=t_dialer J=5` = 25,680 checks passed including 1,041 for DialerAbort.
+
+## F12323. REGALLOC proof: provable whole-function register permutations (commuted compare-branch + layout-shifted branch targets) -- `FindCorrelation` promoted
+
+Tooling change to `tools/toolchain/byteident.py` (the grade-1 renaming proof, `_alpha_live_why` ->
+`_alpha_live_once`).  Owner-authorised tooling lane; no reconstruction source changed.
+
+ADDED -- both certify a shape where the register choice changes the BYTES while the instruction
+sequence is unchanged:
+
+1. **Commuted compare-branch.**  `cmp SRC,DST` computes `DST-SRC`; the reversed spelling computes the
+negation, so only the flag the following branch tests matters: `cmp A,B; jcc_mirror` and `cmp B,A; jcc`
+are the same test (mirror pairs `jbe`<->`jae`, `jl`<->`jg`, `jb`<->`ja`; `test` is commutative
+outright).  The candidate pair is REWRITTEN into the reference's order and the ordinary renaming proof
+runs on the result (one implementation).  A flag-liveness gate (`_commute_flags_dead`) walks the real
+CFG from the branch's successors and requires a FULL flag overwrite before any flag reader
+(`jcc`/`set*`/`cmov*`/`adc`/`sbb`/`pushf`), refusing on any indirect or unresolvable transfer; a
+bounded second pass handles the `je`/`jne` self-mirror ambiguity and runs only when the first fails.
+2. **Layout-shifted branch targets.**  A permutation is not layout-free (x86 accumulator forms are a
+byte shorter: `or $0xc00,%ax` is 4 bytes, `or $0xc00,%dx` is 5), so a different register shifts every
+later byte address and the same branch encodes a different displacement; the proof compares the
+target ROW, not the byte offset.
+
+CONTROLS (`--self-test`, exit 0): 48 renaming cases (19 accept / 29 reject) + 3 target cases + 59
+relocation cases + the 11 fidelity / 4 widthaudit / 10 framefree / 77 ratchet-self-test suites.
+Negatives that FIRE include: commuted `cmp` with LIVE flags, a non-mirror branch (`jb` vs `jl`), a
+different immediate, a changed operand width, a non-bijective swapped map, `imul` vs `mul`, a branch
+to a different row, and a branch to an interior address.
+
+IMPACT (isolated on a frozen `build/tc_out` snapshot, HEAD proof vs patched proof on identical
+objects): **exactly one symbol moves -- `FindCorrelation` NONMATCH -> REGALLOC** -- with NO EXACT loss
+and no new NONMATCH; `--ratchet` exit 0.  Live census: 1,262 EXACT / 36 REGALLOC / 553 NONMATCH /
+1,298 matched / 1 UNRESOLVED.
+
+`FindCorrelation` is REGALLOC, not EXACT: the candidate uses `or $0xc00,%dx` (5 bytes) where the
+reference uses the accumulator `or $0xc00,%ax` (4 bytes), shifting the loop head and back-edge
+displacement; the sequence is identical under the `eax`<->`edx` permutation.  INDEPENDENTLY VERIFIED
+from the objects: the ref and candidate EXIT blocks are byte-identical (`mov eax,[esp+0x8]` ->
+`mov [esi],ebp` -> pops -> `ret`), so the permutation does NOT move the return value.
+
+SCOPE LIMITS (recorded in scratch/eqproof/report.md section 5): NOT semantic equivalence (instruction
+and operand sequence under a per-live-range register bijection; no execution); the ABI return register
+is NOT independently checked (pre-existing -- a whole-function swap that moves a value returned in
+`%eax` is accepted; adding such a check would reject more and was out of scope); flag liveness is
+conservative (partial flag writers are treated as transparent -> false negatives, never false
+accepts); branch-target normalisation is positional (`loop`/`jcxz`/local `call`s are not normalised);
+only the immediately following branch consumes a commuted comparison.

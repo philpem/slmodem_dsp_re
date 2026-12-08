@@ -863,8 +863,175 @@ def insns(path, sym):
     return InstructionSequence([tuple(r) for r in rows], offsets)
 
 
-def _alpha_live_why(x, y):
-    """Same instructions and operands up to a register renaming, PER LIVE RANGE.
+# ---------------------------------------------------------------------------
+# Commuted compare-branch certificates (the FindCorrelation residue).
+#
+# `cmp SRC,DST` computes DST-SRC; writing the operands in the opposite order
+# computes the NEGATION, which sets different condition flags.  The flag a
+# conditional branch tests is nevertheless preserved when the operands are
+# commuted AND the branch condition is MIRRORED (`jbe`<->`jae`, `jl`<->`jg`,
+# `jb`<->`ja`, ...).  GCC 3.4.2 emits the same comparison both ways depending
+# on which value its allocator placed in which register, so a PURE RENAMING can
+# carry this one local reordering; `test` is commutative outright and needs no
+# condition change.  This is a loosening, so it is bounded to exactly that
+# shape: the comparison must be written in the opposite order, the immediately
+# following conditional branch must be the mirror, and the comparison's flags
+# must be dead past that branch (`_commute_flags_dead`) because swapping the
+# operands changes CF/SF/OF and a later reader would observe the difference.
+#
+# Only mnemonics objdump actually emits are listed; everything else, including
+# `jo`/`jno`/`js`/`jns`/`jp`/`jnp`, falls through to the existing rejection.
+# ---------------------------------------------------------------------------
+_COMMUTABLE_COMPARE = frozenset((
+    "cmp", "cmpl", "cmpw", "cmpb", "test", "testl", "testw", "testb"))
+_TEST_FAMILY = frozenset(("test", "testl", "testw", "testb"))
+_SYNONYM_JCC = {"jz": "je", "jnz": "jne", "jc": "jb", "jnc": "jae",
+                "jna": "jbe", "jnae": "jb", "jnb": "jae", "jnbe": "ja",
+                "jng": "jle", "jnge": "jl", "jnl": "jge", "jnle": "jg"}
+_CANON_JCC = frozenset(("ja", "jae", "jb", "jbe", "je", "jne", "jg", "jge",
+                        "jl", "jle", "jo", "jno", "jp", "jnp", "js", "jns"))
+# Swapping `cmp`'s operands mirrors these conditions; `je`/`jne` are their own
+# mirror.  OF, SF and PF are antisymmetric under negation, so their branches are
+# deliberately absent: a commutation cannot certify them.
+_MIRROR_CMP = {"ja": "jb", "jb": "ja", "jae": "jbe", "jbe": "jae",
+               "jg": "jl", "jl": "jg", "jge": "jle", "jle": "jge",
+               "je": "je", "jne": "jne"}
+# Instructions that READ the condition flags.  Over-inclusion only makes the
+# liveness refusal fire more often, never less; `set*`/`cmov*` cover the whole
+# condition-coded families.
+_FLAG_READERS = frozenset((
+    "adc", "sbb", "rcl", "rcr", "pushf", "pushfd", "lahf", "cmc",
+    "daa", "das", "aaa", "aas", "aam", "aad", "into", "int", "int3",
+    "fcomi", "fcomip", "fucomi", "fucomip", "comiss", "comisd",
+    "ucomiss", "ucomisd"))
+# Instructions that overwrite EVERY condition flag, so an older comparison's
+# flags are dead after them.  inc/dec, the shifts, mul/div and bt write only
+# SOME flags and are deliberately absent: they must not appear to kill a flag
+# the branch might still depend on.  A `call` clobbers caller flags by the ABI.
+_FLAG_KILLERS = frozenset((
+    "add", "sub", "and", "or", "xor", "cmp", "cmpl", "cmpw", "cmpb",
+    "test", "testl", "testw", "testb", "neg", "sahf", "popf", "popfd",
+    "xadd", "cmpxchg", "call", "iret", "iretd"))
+_BRANCH_OFFSET = re.compile(r"\.([+-]?\d+)\Z")
+
+
+def _canon_jcc(mn):
+    """Conditional-jump mnemonic normalised, or None if `mn` is not a jcc."""
+    if mn in _CANON_JCC:
+        return mn
+    return _SYNONYM_JCC.get(mn)
+
+
+def _mirror_branch(mn, cond):
+    """Condition the branch tests once the comparison's operands are swapped."""
+    if mn in _TEST_FAMILY:
+        return cond
+    return _MIRROR_CMP.get(cond)
+
+
+def _is_flag_reader(mn):
+    return (mn in _CANON_JCC or mn in _SYNONYM_JCC or mn in _FLAG_READERS
+            or mn.startswith("set") or mn.startswith("cmov"))
+
+
+def _branch_offset(ops):
+    """The function-relative target a branch operand encodes, or None."""
+    m = _BRANCH_OFFSET.fullmatch(ops.strip())
+    return int(m.group(1)) if m else None
+
+
+def _normalise_targets(rows, idx_map, offsets):
+    """Rewrite branch displacements as the LOGICAL ROW they target.
+
+    A register permutation is not layout free: x86 encodes the accumulator
+    forms more tightly (`or $0xc00,%ax` is 4 bytes, `or $0xc00,%dx` 5), so
+    choosing a different register changes the length of an instruction and
+    shifts every byte address after it.  The same branch then encodes a
+    different displacement while still targeting the same statement.  Compare
+    the target ROW, not the byte offset, so a renaming that alters encodings is
+    still recognised.  A displacement that names no row boundary (an interior
+    or out-of-function target) is left literal and still mismatches.
+    """
+    if offsets is None:
+        return rows
+    position = {offsets[j]: k for k, j in enumerate(idx_map)}
+    out = []
+    for mn, ops in rows:
+        if mn == "jmp" or _canon_jcc(mn) is not None:
+            target = _branch_offset(ops)
+            if target is not None and target in position:
+                ops = ".row%d" % position[target]
+        out.append((mn, ops))
+    return out
+
+
+def _commute_flags_dead(rows, offsets, idx_map, pos):
+    """True iff the compare at stripped row `pos` has no live flags past its
+    branch (stripped row `pos + 1`).
+
+    Conservative by construction: an indirect or unresolvable transfer, a
+    missing offset, or a flag reader before any full overwrite all return
+    False, so the commutation is refused rather than assumed safe.  `rows`
+    and `offsets` are the UNSTRIPPED disassembly and its byte offsets;
+    `idx_map[pos]` is the raw index of the compare.
+    """
+    if offsets is None or pos + 1 >= len(idx_map):
+        return False
+    by_offset = {}
+    for j, off in enumerate(offsets):
+        by_offset.setdefault(off, j)
+
+    def successors(j):
+        mn, ops = rows[j]
+        if mn in ("ret", "retn", "retf", "iret", "iretd"):
+            return []
+        if mn == "call":
+            return []                 # caller's flags are clobbered by the ABI
+        if mn == "jmp":
+            target = _branch_offset(ops)
+            if target is None:
+                return None           # indirect jump: cannot follow
+            return [by_offset[target]] if target in by_offset else []
+        if _canon_jcc(mn) is not None:
+            target = _branch_offset(ops)
+            if target is None:
+                return None           # indirect conditional jump: cannot follow
+            out = []
+            if target in by_offset:
+                out.append(by_offset[target])
+            if j + 1 < len(rows):
+                out.append(j + 1)
+            return out
+        return [j + 1] if j + 1 < len(rows) else []
+
+    start = successors(idx_map[pos + 1])
+    if start is None:
+        return False
+    seen, stack = set(), list(start)
+    while stack:
+        j = stack.pop()
+        if j in seen:
+            continue
+        seen.add(j)
+        mn, _ = rows[j]
+        if _is_flag_reader(mn):
+            return False
+        if mn in _FLAG_KILLERS:
+            continue
+        nxt = successors(j)
+        if nxt is None:
+            return False
+        stack.extend(nxt)
+    return True
+
+
+def _alpha_live_once(x, y, include_self=False):
+    """One pass: same instructions and operands up to a renaming, PER LIVE RANGE.
+
+    `_alpha_live_why` drives this twice (see there).  `include_self` widens the
+    commuted-compare rewrite to the self-mirror conditions (`je`/`jne`), whose
+    operand swap is only needed when the in-order reading conflicts.
+
 
     This is grade 1 and it is STRICTER than `compare.py`, which drops operands
     altogether -- there, `mov $1,%eax` and `mov $2,%ebx` both read as `mov`.
@@ -909,8 +1076,24 @@ def _alpha_live_why(x, y):
     #
     if any("@R_386_32:('exact-switch-v1'," in operands for _, operands in x + y):
         return 'anonymous switch destination proved for exact bytes only'
+    #
+    # Keep the UNSTRIPPED rows and their byte offsets: a commuted compare's
+    # flag liveness has to be followed through the real control flow, and the
+    # branch targets are byte offsets into that list.
+    #
+    raw_x, raw_y = x, y
+    xoff = getattr(raw_x, "offsets", None)
+    yoff = getattr(raw_y, "offsets", None)
     x = [r for r in x if not _padding(*r)]
     y = [r for r in y if not _padding(*r)]
+    xidx = [j for j, r in enumerate(raw_x) if not _padding(*r)]
+    yidx = [j for j, r in enumerate(raw_y) if not _padding(*r)]
+    #
+    # A branch displacement is a layout artefact; compare the logical target.
+    # See _normalise_targets for why a register permutation can move it.
+    #
+    x = _normalise_targets(x, xidx, xoff)
+    y = _normalise_targets(y, yidx, yoff)
 
     if len(x) != len(y):
         sx = len(x)
@@ -939,6 +1122,58 @@ def _alpha_live_why(x, y):
             fwd[old] = None
         fwd[fu], rev[fv] = fv, fu
         return True
+
+    #
+    # COMMUTED COMPARE-BRANCHES.  `cmp` is antisymmetric: writing its operands
+    # in the opposite order computes the negation, which sets different flags.
+    # When the candidate's following branch tests the MIRROR condition
+    # (`jbe`<->`jae`, `jl`<->`jg`, `jb`<->`ja`, ...) the branch decision is
+    # nevertheless the same, so `cmp A,B; jcc_mirror` and `cmp B,A; jcc` are
+    # the same test.  Rewrite the candidate into the reference's operand order
+    # and condition and let the ordinary renaming proof below compare them.
+    #
+    # This is only a RENAMING when the comparison's flags die at that branch:
+    # the operand swap changes CF/SF/OF (and PF/AF), so a later reader would
+    # observe a different value.  `_commute_flags_dead` proves they are dead
+    # past that branch (and refuses indirect or unresolvable control flow), so
+    # a candidate is accepted only when nothing later can see the swap.  The
+    # rewrite is semantics-preserving whether or not the operands were already
+    # in the reference's order, so it never lets a genuine difference through.
+    #
+    commuted = []
+    for j in range(len(x) - 1):
+        if x[j][0] not in _COMMUTABLE_COMPARE or x[j][0] != y[j][0]:
+            continue
+        cx = _canon_jcc(x[j + 1][0])
+        cy = _canon_jcc(y[j + 1][0])
+        if cx is None or cy is None:
+            continue
+        mirror = _mirror_branch(x[j][0], cx)
+        if mirror is None:
+            continue
+        # `cy != cx` is a REQUIRED commutation: the branch mnemonics already
+        # differ, so the in-order reading cannot be right.  `cy == cx ==
+        # mirror` is the ambiguous self-mirror case (`je`/`jne`), where either
+        # reading can be the consistent one; only the second pass rewrites it.
+        if cy != cx:
+            if cy == mirror:
+                commuted.append(j)
+        elif include_self and mirror == cx:
+            commuted.append(j)
+    if commuted:
+        y = list(y)
+        for j in commuted:
+            y[j] = (y[j][0], ",".join(reversed(_fields(y[j][1]))))
+            y[j + 1] = (x[j + 1][0], y[j + 1][1])
+        for j in commuted:
+            # `test` commutes with IDENTICAL flags; only `cmp`'s negation makes
+            # flag liveness matter to the rewrite.
+            if x[j][0] in _TEST_FAMILY:
+                continue
+            if not (_commute_flags_dead(raw_x, xoff, xidx, j) and
+                    _commute_flags_dead(raw_y, yoff, yidx, j)):
+                return ("row %d COMMUTED COMPARE: the comparison's flags are "
+                        "still live after its branch" % j)
 
     for i, ((mx, ox), (my, oy)) in enumerate(zip(x, y)):
         if mx != my:
@@ -1018,6 +1253,26 @@ def _alpha_live_why(x, y):
         if REGTOK.sub("%r", ox) != REGTOK.sub("%r", oy):
             return ("row %d NON-REGISTER OPERAND  %s | %s" % (i, ox, oy))
     return None
+
+
+def _alpha_live_why(x, y):
+    """Grade-1 verdict under the renaming proof, with commuted compares.
+
+    Two bounded passes.  The first rewrites only the comparisons whose branch
+    is the REQUIRED mirror (`cy != cx`); the second additionally rewrites the
+    ambiguous self-mirror comparisons (`je`/`jne`, `cy == cx`) that the
+    in-order reading can conflict with.  The second is tried only when the
+    first fails, so a pair the ordinary proof already accepts is judged exactly
+    as before, and a pair accepted by either pass is a renaming (the rewrite is
+    semantics-preserving, and the flag liveness gate keeps the comparison's
+    changed flags unobservable).
+    """
+    reason = _alpha_live_once(x, y)
+    if reason is None:
+        return None
+    if _alpha_live_once(x, y, include_self=True) is None:
+        return None
+    return reason
 
 
 def framefree_certificate(x, y):
@@ -1197,13 +1452,71 @@ SELF_TESTS = [
      ["mov (%ebx),%eax", "lea 0x4(%esi),%edi",        "mov %edi,(%eax)"]),
     ("indexed memory is one operand, not a definition of the scale", False,
      ["movswl 0x56(%ebp,%ebx,2),%eax"], ["movswl 0x56(%ebp,%ebx,4),%eax"]),
+    #
+    # COMMUTED COMPARE-BRANCHES (the FindCorrelation residue).  `cmp` operands
+    # in the opposite order with the MIRRORED branch condition are the same
+    # test; the comparison's flags must die at that branch or the swap would be
+    # visible to a later reader.  `test` is commutative outright.
+    #
+    ("commuted cmp/branch is one test (jb<->ja)", True,
+     ["cmp %edx,%ebp", "jb .3", "mov %edx,%ebp", "xor %eax,%eax", "ret"],
+     ["cmp %ebp,%eax", "ja .3", "mov %eax,%ebp", "xor %eax,%eax", "ret"]),
+    ("commuted cmp/branch is one test (jae<->jbe)", True,
+     ["cmp %ebp,%edx", "jae .3", "xor %eax,%eax", "ret"],
+     ["cmp %edx,%ebp", "jbe .3", "xor %eax,%eax", "ret"]),
+    ("commuted cmp/branch signed (jge<->jle)", True,
+     ["cmp %ebp,%edx", "jge .3", "xor %eax,%eax", "ret"],
+     ["cmp %edx,%ebp", "jle .3", "xor %eax,%eax", "ret"]),
+    ("commuted cmp with a self-mirror branch still binds", True,
+     ["cmp %edx,%ebp", "jne .3", "xor %eax,%eax", "ret"],
+     ["cmp %ebp,%eax", "jne .3", "xor %eax,%eax", "ret"]),
+    ("commuted cmp with LIVE flags is refused", False,
+     ["cmp %edx,%ebp", "jb .2", "mov %edx,%ebp", "sbb %eax,%eax", "ret"],
+     ["cmp %ebp,%eax", "ja .2", "mov %eax,%ebp", "sbb %eax,%eax", "ret"]),
+    ("a non-mirror branch is not a commutation", False,
+     ["cmp %edx,%ebp", "jb .3", "mov %edx,%ebp", "xor %eax,%eax", "ret"],
+     ["cmp %ebp,%eax", "jl .3", "mov %eax,%ebp", "xor %eax,%eax", "ret"]),
+    ("a commutation cannot hide a different immediate", False,
+     ["cmp $0x1,%ebp", "jb .3", "xor %eax,%eax", "ret"],
+     ["cmp %ebp,$0x2", "ja .3", "xor %eax,%eax", "ret"]),
+    ("a commutation cannot change an operand width", False,
+     ["cmp %edx,%ebp", "jb .3", "xor %eax,%eax", "ret"],
+     ["cmp %bp,%ax", "ja .3", "xor %eax,%eax", "ret"]),
+    ("a commuted mapping must still be bijective", False,
+     ["cmp %edx,%ebp", "jb .3", "mov %edx,%eax", "xor %ecx,%ecx", "ret"],
+     ["cmp %ebp,%eax", "ja .3", "mov %ecx,%eax", "xor %ecx,%ecx", "ret"]),
+    ("a genuine operation difference is not a commutation", False,
+     ["imul %edx,%eax", "xor %ecx,%ecx", "ret"],
+     ["mul %edx", "xor %ecx,%ecx", "ret"]),
+]
+
+#
+# Layout-shifted branch targets.  A register permutation changes instruction
+# encodings (the accumulator forms are shorter), moving every later byte
+# address, so the same branch encodes a different displacement.  These use
+# explicit per-side offsets; the shared SELF_TESTS harness cannot express them.
+#
+TARGET_TESTS = [
+    ("same logical target from a shifted layout is a renaming", True,
+     [("cmp", "%eax,%ebx"), ("jb", ".6"), ("xor", "%ecx,%ecx"), ("ret", "")], [0, 2, 4, 6],
+     [("cmp", "%eax,%ebx"), ("jb", ".7"), ("xor", "%ecx,%ecx"), ("ret", "")], [0, 2, 5, 7]),
+    ("a branch to a DIFFERENT row is not a renaming", False,
+     [("cmp", "%eax,%ebx"), ("jb", ".6"), ("xor", "%ecx,%ecx"), ("ret", "")], [0, 2, 4, 6],
+     [("cmp", "%eax,%ebx"), ("jb", ".4"), ("xor", "%ecx,%ecx"), ("ret", "")], [0, 2, 4, 6]),
+    ("a branch to an interior address is not a renaming", False,
+     [("cmp", "%eax,%ebx"), ("jb", ".6"), ("xor", "%ecx,%ecx"), ("ret", "")], [0, 2, 4, 6],
+     [("cmp", "%eax,%ebx"), ("jb", ".5"), ("xor", "%ecx,%ecx"), ("ret", "")], [0, 2, 4, 6]),
 ]
 
 
 def self_test():
     """Half of these must FAIL to match.  A looser check needs both halves."""
     def rows(src):
-        return [tuple(s.split(None, 1)) if " " in s else (s, "") for s in src]
+        # Carry byte offsets so the commutation and target-rewrite paths (which
+        # need the control flow) are actually exercised; offsets 0..n-1 make a
+        # `.k` branch operand name row k.
+        out = [tuple(s.split(None, 1)) if " " in s else (s, "") for s in src]
+        return InstructionSequence(out, list(range(len(out))))
     bad = 0
     for name, want, a, b in SELF_TESTS:
         got = alpha_equal(rows(a), rows(b))
@@ -1214,7 +1527,17 @@ def self_test():
     print("\n  %d case(s), %d accept, %d reject, %d failure(s)"
           % (len(SELF_TESTS), sum(1 for c in SELF_TESTS if c[1]),
              sum(1 for c in SELF_TESTS if not c[1]), bad))
-    return 1 if relocation_self_test() or bad else 0
+    tbad = 0
+    for name, want, lrows, loff, rrows, roff in TARGET_TESTS:
+        got = alpha_equal(InstructionSequence(lrows, loff),
+                          InstructionSequence(rrows, roff))
+        if got != want:
+            tbad += 1
+        print("  %s  %-56s want=%-5s got=%s"
+              % ("ok  " if got == want else "FAIL", name, want, got))
+    print("\n  %d target case(s), %d failure(s)"
+          % (len(TARGET_TESTS), tbad))
+    return 1 if relocation_self_test() or bad or tbad else 0
 
 
 def relocation_self_test():
