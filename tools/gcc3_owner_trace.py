@@ -6,9 +6,14 @@ ordinary i386 cdecl. No external entry edges, signals, self-modification or
 callee summaries are modeled. Unknown control flow refuses the entire symbol.
 Store denominators cover decoded MOV/MOVb/MOVw/MOVl stores only. Unsupported
 instructions have a separate count and may contain unclassified memory accesses.
-Pointer-load origins identify a static load site, not a dynamic value epoch.
-Only entry-argument roots (and copies/constant subobjects) can pair across
-objects; pointer loads and call returns retain site-local provenance only.
+Entry-argument roots and nested 32-bit pointer loads can pair across objects
+only in the first entry-memory epoch: every incoming CFG path must be free
+of non-stack writes, calls, unknown instructions and loop backedges. The full
+owner/offset/load-width path is retained. Later reloads and call returns stay
+site-local; captured entry-epoch pointers remain values after memory changes.
+Only private stack storage below entry ESP is assumed disjoint from input
+objects. Writes overlapping the return-address/argument area end the epoch.
+This is bounded first-epoch correspondence, not general alias/epoch analysis.
 """
 import argparse
 from collections import Counter, deque
@@ -58,7 +63,7 @@ def plus(value, delta):
 
 
 def initial():
-    return ({r: ('stack', 0) if r == 'esp' else UNKNOWN for r in REGS}, {})
+    return ({r: ('stack', 0) if r == 'esp' else UNKNOWN for r in REGS}, {}, True)
 
 
 def merge(a, b):
@@ -66,7 +71,7 @@ def merge(a, b):
         return x if x == y else (UNKNOWN if UNKNOWN in (x, y) else AMBIGUOUS)
     return ({r: meet(a[0][r], b[0][r]) for r in REGS},
             {k: meet(a[1].get(k, UNKNOWN), b[1].get(k, UNKNOWN))
-             for k in a[1].keys() | b[1].keys()})
+             for k in a[1].keys() | b[1].keys()}, a[2] and b[2])
 
 
 def address(operand, regs):
@@ -76,7 +81,20 @@ def address(operand, regs):
     return plus(regs[match['base']], number(match['disp'] or '0'))
 
 
-def value(operand, regs, stack, site):
+def path_depth(owner):
+    """Count only complete, supported address paths; refuse invented roots."""
+    if owner[0] != 'address':
+        return None
+    origin = owner[1]
+    if origin[0] == 'entry-arg':
+        return 0
+    if origin[0] == 'entry-load' and origin[1] == 32:
+        depth = path_depth(origin[2])
+        return None if depth is None else depth + 1
+    return None
+
+
+def value(operand, regs, stack, site, entry_epoch=False):
     if operand.startswith('$'):
         n = number(operand[1:])
         return ('constant', n) if n is not None else UNKNOWN
@@ -95,6 +113,9 @@ def value(operand, regs, stack, site):
             return ('address', ('entry-arg', offset // 4), 0)
         return UNKNOWN
     if owner[0] == 'address':
+        depth = path_depth(owner)
+        if entry_epoch and depth is not None and depth < 8:
+            return ('address', ('entry-load', 32, owner), 0)
         return ('address', ('pointer-load', site, owner), 0)
     return owner
 
@@ -120,10 +141,12 @@ def invalidate_slot(stack, offset, bits):
 def transfer(row, state):
     at, raw, mnemonic, text = row
     regs, stack = state[0].copy(), state[1].copy()
+    entry_epoch = state[2]
     ops = parts(text)
     stores = []
     unsupported = False
     def put(target, val, bits=32):
+        nonlocal entry_epoch
         if target.startswith('%'):
             lane = LANES.get(target[1:])
             if lane:
@@ -131,10 +154,16 @@ def transfer(row, state):
         else:
             owner = address(target, regs)
             if owner[0] == 'stack':
+                # Incoming arguments belong to the caller and may alias an
+                # input object's reachable storage. Only entirely negative
+                # private-frame ranges are disjoint under this boundary.
+                if owner[1] + (bits + 7) // 8 > 0:
+                    entry_epoch = False
                 invalidate_slot(stack, owner[1], bits)
                 if bits == 32:
                     stack[owner[1]] = val
             else:
+                entry_epoch = False
                 # An unproved store can alias any tracked stack spill.
                 stack.clear()
                 stack[None] = UNKNOWN
@@ -145,12 +174,14 @@ def transfer(row, state):
         else:
             if not ops[1].startswith('%'):
                 owner = address(ops[1], regs)
-                val = value(ops[0], regs, stack, at)
+                val = value(ops[0], regs, stack, at, entry_epoch)
                 stores.append({'address': at, 'instruction': mnemonic + ' ' + text,
                                'width': bits, 'owner': owner, 'value': val})
-            put(ops[1], value(ops[0], regs, stack, at), bits)
+            # A narrow MOV loads a scalar lane, never a complete pointer.
+            loaded = value(ops[0], regs, stack, at, entry_epoch)
+            put(ops[1], loaded, bits)
     elif mnemonic in ('movsbl', 'movswl', 'movzbl', 'movzwl') and len(ops) == 2:
-        put(ops[1], ('extended', mnemonic, value(ops[0], regs, stack, at)))
+        put(ops[1], ('extended', mnemonic, value(ops[0], regs, stack, at, False)))
     elif mnemonic in ('xor', 'and', 'or', 'shl', 'shr', 'sar', 'imul') and len(ops) == 2:
         val = ('constant', 0) if mnemonic == 'xor' and ops[0] == ops[1] else UNKNOWN
         put(ops[1], val)
@@ -160,20 +191,21 @@ def transfer(row, state):
         put(ops[1], address(ops[0], regs))
     elif mnemonic in ('add', 'sub') and len(ops) == 2 and ops[0].startswith('$') and number(ops[0][1:]) is not None:
         delta = number(ops[0][1:]) * (1 if mnemonic == 'add' else -1)
-        put(ops[1], plus(value(ops[1], regs, stack, at), delta))
+        put(ops[1], plus(value(ops[1], regs, stack, at, entry_epoch), delta))
     elif mnemonic == 'push' and len(ops) == 1:
-        val = value(ops[0], regs, stack, at)
+        val = value(ops[0], regs, stack, at, entry_epoch)
         regs['esp'] = plus(regs['esp'], -4)
         put('(%esp)', val)
     elif mnemonic == 'pop' and len(ops) == 1:
-        val = value('(%esp)', regs, stack, at)
+        val = value('(%esp)', regs, stack, at, entry_epoch)
         put(ops[0], val)
         regs['esp'] = plus(regs['esp'], 4)
     elif mnemonic == 'leave':
         regs['esp'] = regs['ebp']
-        regs['ebp'] = value('(%esp)', regs, stack, at)
+        regs['ebp'] = value('(%esp)', regs, stack, at, entry_epoch)
         regs['esp'] = plus(regs['esp'], 4)
     elif mnemonic == 'call':
+        entry_epoch = False
         # Site identity is local, never equated merely by target/call ordinal.
         for reg in ('eax', 'ecx', 'edx'):
             regs[reg] = UNKNOWN
@@ -187,16 +219,17 @@ def transfer(row, state):
         # Unknown semantics can include implicit register/memory writes.
         unsupported = True
     if unsupported:
+        entry_epoch = False
         regs = {r: UNKNOWN for r in REGS}
         stack = {key: UNKNOWN for key in stack}
         stack[None] = UNKNOWN
-    return (regs, stack), stores, unsupported
+    return (regs, stack, entry_epoch), stores, unsupported
 
 
 def classify(owner):
     if owner == AMBIGUOUS:
         return 'ambiguous'
-    if owner[0] == 'address' and owner[1][0] == 'entry-arg':
+    if path_depth(owner) is not None:
         return 'supported'
     return 'unknown'
 
@@ -242,7 +275,9 @@ def trace(path, symbol, max_steps=20000):
             raise ValueError('CFG convergence bound exceeded: ' + symbol)
         after, _, _ = transfer(by_at[at], incoming[at])
         for target in successors[at]:
-            joined = merge(incoming[target], after) if target in incoming else after
+            # A repeated static load site does not identify one dynamic value.
+            edge_state = (after[0], after[1], False) if target <= at else after
+            joined = merge(incoming[target], edge_state) if target in incoming else edge_state
             if incoming.get(target) != joined:
                 incoming[target] = joined
                 pending.append(target)
@@ -259,6 +294,11 @@ def trace(path, symbol, max_steps=20000):
             'reachable_instruction_count': len(incoming), 'worklist_steps': steps,
             'unsupported_instruction_addresses': unsupported,
             'unsupported_instruction_count': len(unsupported), 'stores': stores,
+            'entry_epoch_backedges': [[at, target] for at, targets in successors.items()
+                                     for target in targets if target <= at],
+            'entry_epoch_reachable_instructions': sum(state[2] for state in incoming.values()),
+            'entry_loaded_owner_stores': sum(s['status'] == 'supported' and
+                                            s['owner'][1][0] == 'entry-load' for s in stores),
             'denominator': {k: counts[k] for k in ('supported', 'unknown', 'ambiguous')},
             'total_store_count': len(stores)}
 
@@ -314,7 +354,7 @@ def analyze(native, candidate, symbols):
                               'nominations': nominations(a, b)})
     if any(width.sha256(p) != digest for p, digest in hashes.items()):
         raise ValueError('input/dependency changed during analysis')
-    return {'schema': 'gcc3-owner-trace-v1', 'status': 'valid',
+    return {'schema': 'gcc3-owner-trace-v2', 'status': 'valid',
             'inputs': dict(zip(('native', 'candidate'), paths)), 'sha256': hashes,
             'selected_functions': len(functions), 'functions': functions,
             'nomination_count': sum(len(f['nominations']) for f in functions),

@@ -49,14 +49,105 @@ class OwnerTests(unittest.TestCase):
                               'mov 8(%esp),%esi\nmovl $0,28(%esi)\nret')
         self.assertEqual(report['nomination_count'], 0)
 
-    def test_pointer_load_and_call_return_are_local_provenance(self):
-        for load in ('mov (%eax),%eax', 'call external'):
+    def test_call_return_remains_local_provenance(self):
+        for load in ('call external',):
             report = self.compare('mov 4(%esp),%eax\n' + load + '\nmovw $1,4(%eax)\nret',
                                   'mov 4(%esp),%eax\n' + load + '\nmovl $1,4(%eax)\nret')
             self.assertEqual(report['nomination_count'], 0)
             self.assertEqual(report['functions'][0]['native']['stores'][-1]['status'], 'unknown')
             self.assertIn('pointer-load' if load.startswith('mov') else 'call-return',
                           repr(report['functions'][0]['native']['stores'][-1]['owner']))
+
+    def test_nested_entry_epoch_paths_pair_across_registers_and_offsets(self):
+        a = ('mov 4(%esp),%eax\nmov 8(%eax),%edx\n'
+             'lea 4(%edx),%esi\nmov 12(%esi),%edi\nmovw $7,20(%edi)\nret')
+        b = ('mov 4(%esp),%ecx\nmov 8(%ecx),%esi\n'
+             'mov 16(%esi),%eax\nmovl $7,20(%eax)\nret')
+        report = self.compare(a, b)
+        self.assertEqual(report['nomination_count'], 1)
+        origin = report['functions'][0]['native']['stores'][-1]['owner']
+        self.assertEqual(origin, ('address', ('entry-load', 32,
+                         ('address', ('entry-load', 32,
+                          ('address', ('entry-arg', 1), 8)), 16)), 20))
+        self.assertEqual(report['functions'][0]['native']['entry_loaded_owner_stores'], 1)
+
+    def test_nested_owner_path_and_load_width_are_required(self):
+        a = 'mov 4(%esp),%eax\nmov 8(%eax),%esi\nmovw $7,20(%esi)\nret'
+        for load in ('mov 12(%eax),%esi', 'movzwl 8(%eax),%esi',
+                     'movswl 8(%eax),%esi', 'movb 8(%eax),%al'):
+            b = 'mov 4(%esp),%eax\n' + load + '\nmovl $7,20(%esi)\nret'
+            self.assertEqual(self.compare(a, b)['nomination_count'], 0)
+
+    def test_reloads_after_aliasing_store_or_call_are_not_entry_values(self):
+        prefix = 'mov 4(%esp),%esi\nmov 8(%esi),%edi\n'
+        for effect in ('movl $0,8(%esi)',
+                       'mov 8(%esp),%eax\nmovl $0,(%eax)', 'call external'):
+            a = prefix + 'movw $7,20(%edi)\nret'
+            b = prefix + effect + '\nmov 8(%esi),%edi\nmovl $7,20(%edi)\nret'
+            report = self.compare(a, b)
+            self.assertEqual(report['nomination_count'], 0)
+            store = report['functions'][0]['candidate']['stores'][-1]
+            self.assertEqual(store['status'], 'unknown')
+            self.assertIn('pointer-load', repr(store['owner']))
+
+    def test_captured_entry_pointer_survives_memory_effects(self):
+        prefix = 'mov 4(%esp),%esi\nmov 8(%esi),%edi\n'
+        for effect in ('movl $0,8(%esi)', 'call external'):
+            a = prefix + effect + '\nmovw $7,20(%edi)\nret'
+            b = prefix + effect + '\nmovl $7,20(%edi)\nret'
+            self.assertEqual(self.compare(a, b)['nomination_count'], 1)
+
+    def test_one_mutating_branch_invalidates_joined_reload(self):
+        body = ('mov 4(%esp),%esi\ntest %eax,%eax\nje 1f\n'
+                'movl $0,8(%esi)\n1: mov 8(%esi),%edi\nmovw $7,20(%edi)\nret')
+        report = self.compare(body, body.replace('movw $7', 'movl $7'))
+        self.assertEqual(report['nomination_count'], 0)
+        self.assertEqual(report['functions'][0]['native']['stores'][-1]['status'], 'unknown')
+
+    def test_caller_owned_stack_writes_invalidate_nested_reload(self):
+        # p may name caller-owned storage, including an incoming argument slot.
+        prefix = 'mov 4(%esp),%esi\n'
+        native = prefix + 'mov (%esi),%edi\nmovw $7,20(%edi)\nret'
+        for write in ('movl $0,4(%esp)', 'movb $0,5(%esp)',
+                      'movw $0,3(%esp)', 'movl $0,(%esp)'):
+            candidate = prefix + write + '\nmov (%esi),%edi\nmovl $7,20(%edi)\nret'
+            report = self.compare(native, candidate)
+            self.assertEqual(report['nomination_count'], 0)
+            self.assertEqual(report['functions'][0]['candidate']['stores'][-1]['status'], 'unknown')
+
+    def test_private_negative_stack_spill_preserves_entry_epoch(self):
+        body = ('mov 4(%esp),%esi\nsub $8,%esp\nmov %esi,(%esp)\n'
+                'mov 4(%esi),%edi\nmovw $7,20(%edi)\nadd $8,%esp\nret')
+        self.assertEqual(self.compare(body, body.replace('movw $7', 'movl $7'))['nomination_count'], 1)
+
+    def test_equal_unmodified_branch_paths_support_joined_load(self):
+        body = ('mov 4(%esp),%esi\ntest %eax,%eax\nje 1f\n'
+                'mov %esi,%edx\njmp 2f\n1: mov %esi,%edx\n'
+                '2: mov 8(%edx),%edi\nmovw $7,20(%edi)\nret')
+        self.assertEqual(self.compare(body, body.replace('movw $7', 'movl $7'))['nomination_count'], 1)
+
+    def test_loop_reload_loses_entry_epoch_but_preloop_capture_survives(self):
+        loop = ('mov 4(%esp),%esi\n1: mov 8(%esi),%edi\n'
+                'test %eax,%eax\njne 1b\nmovw $7,20(%edi)\nret')
+        report = self.compare(loop, loop.replace('movw $7', 'movl $7'))
+        self.assertEqual(report['nomination_count'], 0)
+        self.assertTrue(report['functions'][0]['native']['entry_epoch_backedges'])
+        capture = ('mov 4(%esp),%esi\nmov 8(%esi),%edi\n'
+                   '1: test %eax,%eax\njne 1b\nmovw $7,20(%edi)\nret')
+        self.assertEqual(self.compare(capture, capture.replace('movw $7', 'movl $7'))['nomination_count'], 1)
+
+    def test_loaded_path_depth_is_bounded(self):
+        for count, expected in ((8, 1), (9, 0)):
+            body = 'mov 4(%esp),%eax\n' + 'mov (%eax),%eax\n' * count + 'movw $7,4(%eax)\nret'
+            self.assertEqual(self.compare(body, body.replace('movw $7', 'movl $7'))['nomination_count'], expected)
+
+    def test_faxvmi_same_displacement_different_owner_is_not_width_defect(self):
+        # Both objects write child+0x1c as a word and root+0x1c as a long.
+        a = ('mov 4(%esp),%eax\nmov 8(%eax),%esi\nmovw $0,28(%esi)\n'
+             'movl $0,28(%eax)\nret')
+        b = ('mov 4(%esp),%esi\nmov 8(%esi),%eax\nmovl $0,28(%esi)\n'
+             'movw $0,28(%eax)\nret')
+        self.assertEqual(self.compare(a, b)['nomination_count'], 0)
 
     def test_partial_high_low_and_word_writes_destroy_pointer(self):
         for reg in ('al', 'ah', 'ax'):

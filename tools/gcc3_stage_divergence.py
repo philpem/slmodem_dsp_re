@@ -219,6 +219,209 @@ def structural_alignment(a, b, limit):
             'scope': 'instruction patterns only; label refs remain literal; notes/CFG not aligned'}
 
 
+
+def instruction_contexts(block):
+    """Keep boundaries that the pattern-only instruction parser omits.
+
+    This is a bounded linear segment, not reconstructed CFG reachability.
+    Labels, barriers, calls, jumps and changing printed basic blocks reset it.
+    """
+    contexts = {}
+    segment, prior_bb, split_next = 0, None, False
+    for match in re.finditer(r'^\((insn|jump_insn|call_insn|code_label|barrier|note)'
+                             r'(?::[^\s]+)?\s+(\d+)([^\n]*)', block, re.M):
+        kind, uid, tail = match.groups()
+        if kind in ('code_label', 'barrier'):
+            split_next = True
+            continue
+        if kind == 'note':
+            if 'NOTE_INSN_BASIC_BLOCK' in tail:
+                split_next = True
+            continue
+        # insn header: UID PREV NEXT BB PATTERN. Missing metadata refuses
+        # inter-instruction propagation instead of silently assuming one block.
+        header = re.match(r'\s+-?\d+\s+-?\d+(?:\s+(-?\d+))?'
+                          r'(?:\s+[^\s()]+:\d+)?\s+\(', tail)
+        bb = int(header[1]) if header and header[1] is not None else None
+        if split_next or header is None or (prior_bb is not None and bb is not None and bb != prior_bb):
+            segment += 1
+        contexts[int(uid)] = {'segment': segment, 'printed_basic_block': bb,
+                              'instruction_kind': kind, 'header_recognized': header is not None}
+        prior_bb = bb
+        split_next = kind != 'insn'
+    return contexts
+
+
+def register_uses(node, path=()):
+    """Explicit register occurrences, including mode/subreg paths, unchanged."""
+    if not isinstance(node, list):
+        return []
+    if register(node) is not None:
+        return [{'path': list(path), 'register': register(node),
+                 'operand': normalize(node)}]
+    return [use for index, child in enumerate(node)
+            for use in register_uses(child, path + (index,))]
+
+
+PURE_VALUE_OPS = {'const_int', 'const_double', 'symbol_ref', 'label_ref',
+                 'const', 'plus', 'minus', 'mult', 'div', 'udiv', 'mod', 'umod',
+                 'neg', 'abs', 'not', 'and', 'ior', 'xor', 'ashift', 'ashiftrt',
+                 'lshiftrt', 'rotate', 'rotatert', 'sign_extend', 'zero_extend',
+                 'truncate', 'float', 'unsigned_float', 'fix', 'unsigned_fix',
+                 'float_extend', 'float_truncate', 'compare', 'eq', 'ne', 'lt',
+                 'le', 'gt', 'ge', 'ltu', 'leu', 'gtu', 'geu', 'if_then_else',
+                 'subreg'}
+
+
+def pure_value(node):
+    if not isinstance(node, list):
+        return True
+    if not node:
+        return False
+    if register(node) is not None:
+        return True
+    op = node[0].split(':')[0]
+    return op in PURE_VALUE_OPS and all(pure_value(x) for x in node[1:])
+
+
+def explicit_read_expression(node):
+    """Allow explicit values and ordinary memory reads, never auto-updates."""
+    if not isinstance(node, list):
+        return True
+    if not node:
+        return False
+    if register(node) is not None:
+        return True
+    op = node[0].split(':')[0]
+    return (op in PURE_VALUE_OPS or op.split('/')[0] == 'mem') and all(
+        explicit_read_expression(x) for x in node[1:])
+
+
+def bounded_def_use(rows, contexts):
+    """Direct explicit reaching definitions in isolated straight-line segments.
+
+    No alias, memory value, implicit-register, CFG-join or path equivalence is
+    proved. Unknown effects clear the map. Hard-register alias/multiword views
+    are not propagated; only exact pseudo-register operands can be paired.
+    """
+    definitions, records = {}, {}
+    previous_segment = None
+    counts = Counter({'instructions': 0, 'register_occurrences': 0,
+                      'classified_uses': 0, 'unclassified_occurrences': 0,
+                      'local_definition_uses': 0, 'unknown_uses': 0,
+                      'unsupported_instructions': 0,
+                      'control_boundaries': 0})
+    for uid, pattern in rows.items():
+        context = contexts.get(uid)
+        if context is None or context['segment'] != previous_segment:
+            definitions.clear()
+            counts['control_boundaries'] += 1
+        previous_segment = context['segment'] if context else None
+        direct_set = isinstance(pattern, list) and len(pattern) == 3 and pattern[0] == 'set'
+        assignment, prefix, clobbers = pattern if direct_set else None, (), []
+        if isinstance(pattern, list) and pattern and pattern[0] == 'parallel':
+            children = [(i, x) for i, x in enumerate(pattern) if isinstance(x, list)]
+            assignments = [(i, x) for i, x in children if x and x[0] == 'set' and len(x) == 3]
+            clobbers = [x[1] for _, x in children if len(x) == 2 and x[0] == 'clobber'
+                        and register(x[1]) is not None]
+            if len(assignments) == 1 and len(clobbers) + 1 == len(children):
+                position, assignment = assignments[0]
+                prefix = (position,)
+        destination = assignment[1] if assignment is not None else None
+        source = assignment[2] if assignment is not None else None
+        dest_reg = register(destination)
+        # A store has explicit address uses, but no memory value provenance.
+        store = (assignment is not None and isinstance(destination, list) and destination
+                 and destination[0].split(':')[0].split('/')[0] == 'mem')
+        supported = (assignment is not None and context is not None
+                     and context['header_recognized']
+                     and context['instruction_kind'] == 'insn'
+                     and (dest_reg is not None or store)
+                     and explicit_read_expression(source)
+                     and (not store or explicit_read_expression(destination)))
+        if supported:
+            uses = register_uses(source, prefix + (2,))
+            if store:
+                uses += register_uses(destination, prefix + (1,))
+        else:
+            uses = register_uses(pattern)
+        record = {'uid': uid, 'context': context, 'pattern': normalize(pattern),
+                  'supported_explicit_assignment': supported, 'uses': []}
+        for use in uses:
+            prior = definitions.get(use['register'])
+            compatible = supported and prior is not None and prior['destination'] == use['operand']
+            result = dict(use, status='local-explicit-definition' if compatible else 'unknown',
+                          role='explicit-use' if supported else 'unclassified-register-occurrence')
+            if compatible:
+                result['definition'] = prior
+            else:
+                result['reason'] = ('hard-register/entry/cleared/unsupported definition or different mode/view')
+            record['uses'].append(result)
+            counts['register_occurrences'] += 1
+            if supported:
+                counts['classified_uses'] += 1
+                counts['local_definition_uses' if compatible else 'unknown_uses'] += 1
+            else:
+                counts['unclassified_occurrences'] += 1
+        # Do not carry a definition through a call, branch or opaque effect.
+        if not supported:
+            definitions.clear()
+            counts['unsupported_instructions'] += 1
+        elif dest_reg is not None:
+            definitions.pop(dest_reg, None)
+            # Pseudo numbers identify a whole value in these dumps. Hardware
+            # register allocation and overlapping views need another analysis.
+            if dest_reg >= 53 and pure_value(source):
+                definitions[dest_reg] = {'uid': uid, 'destination': normalize(destination),
+                                         'value': normalize(source),
+                                         'input_origins': [{'path': u['path'], 'operand': u['operand'],
+                                                           'status': u['status'],
+                                                           'definition_uid': u.get('definition', {}).get('uid')}
+                                                          for u in record['uses']]}
+        if supported:
+            for clobber in clobbers:
+                definitions.pop(register(clobber), None)
+        counts['instructions'] += 1
+        records[uid] = record
+    return {'denominator': dict(counts), 'instructions': records,
+            'scope': 'explicit pseudo-register definitions in one straight-line segment; no memory/CFG/implicit-register proof'}
+
+
+def def_use_correspondence(a, b, acontexts, bcontexts, alignment, radius=3):
+    """Report value origins near the first anchored difference, never rename."""
+    left, right = bounded_def_use(a, acontexts), bounded_def_use(b, bcontexts)
+    pairs = alignment.get('examples', [])
+    center = pairs[0] if pairs else None
+    out = {'scope': left['scope'], 'left_denominator': left['denominator'],
+           'right_denominator': right['denominator'], 'window_radius': radius, 'semantic_proof': False,
+           'status': 'no-anchored-changed-pair', 'operand_pairs': [], 'windows': {}}
+    if center is None:
+        return out
+    lu, ru = center['left_uid'], center['right_uid']
+    out.update(status='bounded-correspondence', center={'left_uid': lu, 'right_uid': ru,
+                                                        'basis': center['basis']})
+    for side, rows, trace, uid in [('left', a, left, lu), ('right', b, right, ru)]:
+        ids = list(rows); index = ids.index(uid)
+        out['windows'][side] = [trace['instructions'][u] for u in ids[max(0, index-radius):index+radius+1]]
+    x = {tuple(use['path']): use for use in left['instructions'][lu]['uses']}
+    y = {tuple(use['path']): use for use in right['instructions'][ru]['uses']}
+    for path in sorted(set(x) | set(y)):
+        ax, by = x.get(path), y.get(path)
+        status = 'unmatched-use'
+        if ax and by:
+            if ax['operand'] != by['operand']:
+                status = 'different-explicit-register-or-view'
+            elif ax['status'] != 'local-explicit-definition' or by['status'] != 'local-explicit-definition':
+                status = 'unknown-reaching-definition'
+            else:
+                status = ('same-explicit-definition-pattern' if ax['definition']['value'] == by['definition']['value']
+                          else 'different-explicit-definition-pattern')
+        out['operand_pairs'].append({'path': list(path), 'status': status,
+                                     'input_values_proved_equal': False,
+                                     'interpretation': 'immediate definition syntax only; prior input values unproved',
+                                     'left': ax, 'right': by})
+    return out
+
 def immediate(node):
     return (isinstance(node, list) and node
             and node[0] in ('const_int', 'const_double:SF', 'const_double:DF',
@@ -279,7 +482,9 @@ def compare(left, right, header, stem=None, clone=None, all_clones=False,
         # the pathname during analysis. This is per-file, not a build snapshot.
         left_bytes, right_bytes = ls[stage].read_bytes(), rs[stage].read_bytes()
         lc, lrows = selected_streams(ls[stage], header, clone, all_clones, left_bytes)
+        lcontexts = {i: instruction_contexts(chunks(ls[stage], header, left_bytes)[i]) for i in lrows}
         rc, rrows = selected_streams(rs[stage], header, clone, all_clones, right_bytes)
+        rcontexts = {i: instruction_contexts(chunks(rs[stage], header, right_bytes)[i]) for i in rrows}
         if lc != rc or set(lrows) != set(rrows):
             raise ValueError('clone sets differ')
         if match_counts is None:
@@ -294,6 +499,8 @@ def compare(left, right, header, stem=None, clone=None, all_clones=False,
                'clones': []}
         for index in lrows:
             a, b = lrows[index], rrows[index]
+            alignment = structural_alignment(a, b, max(limit, 1))
+            value_trace = def_use_correspondence(a, b, lcontexts[index], rcontexts[index], alignment)
             stream_count += 2
             changed = [uid for uid in sorted(set(a) | set(b))
                        if uid not in a or uid not in b
@@ -303,6 +510,7 @@ def compare(left, right, header, stem=None, clone=None, all_clones=False,
                                   'right_instructions': len(b),
                                   'equal': not changed and order_equal,
                                   'structural_alignment': structural_alignment(a, b, limit),
+                                  'bounded_def_use': value_trace,
                                   'instruction_uid_order_equal': order_equal,
                                   'changed_uid_count': len(changed),
                                   'changed_uids': changed,
