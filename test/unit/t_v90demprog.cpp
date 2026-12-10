@@ -1286,7 +1286,7 @@ run_state_controls(void)
  * prefilter, AGC, resampler, equaliser and P3 decision machine successfully.
  */
 static int
-run_constructed_phase3(void)
+run_constructed_phase3(const unsigned char *fuzz_input = 0)
 {
 	struct trial_args t;
 	int flag, call;
@@ -1295,8 +1295,20 @@ run_constructed_phase3(void)
 
 	diff_begin("V90Demodulator::progress, constructed Phase-3 chain");
 
-	for (flag = 0; flag < 2; flag++) {
+	/* The optional input selects one fresh component session.  Its format is
+	 * documented by test/fuzz/v90demprog.cpp; the ordinary fixture retains
+	 * both original sessions, samples, and denominator checks. */
+	for (flag = fuzz_input ? (fuzz_input[0] & 1) : 0;
+	     flag < (fuzz_input ? (fuzz_input[0] & 1) + 1 : 2); flag++) {
 		int side;
+		int call_limit = fuzz_input ? 1 + (fuzz_input[1] & 3) : 4;
+
+		if (fuzz_input) {
+			set_level(0);
+			dsplib_debug_capture_on = 0;
+			dsplib_debug_capture_reset();
+			memset(flow_parm_, 0, sizeof flow_parm_);
+		}
 
 		t.latch = 1;
 		t.flag = (unsigned int)flag;
@@ -1401,12 +1413,23 @@ run_constructed_phase3(void)
 			    P3(1)->sdDetector->history != 0 &&
 			    P3(1)->sdDetector->historyLength == 12, 1, flag);
 
-		for (call = 0; call < 4; call++) {
+		for (call = 0; call < call_limit &&
+		     (!fuzz_input || diff_failures == 0); call++) {
 			unsigned int nofOut[2];
 			unsigned char pre_sd[2][sizeof(V90SdDetector)];
 			V90SdDetector *sd0 = P3(0)->sdDetector;
 			V90SdDetector *sd1 = P3(1)->sdDetector;
 			long tag = flag * 100 + call;
+
+			if (fuzz_input) {
+				unsigned int i;
+				for (i = 0; i < PROG_IN; i++) {
+					int sample = fuzz_input[2 + call * PROG_IN + i];
+					if (sample >= 128)
+						sample -= 256;
+					prog_in[i] = (float)sample * (1.0f / 128.0f);
+				}
+			}
 
 			memcpy(pre_equ[0], equ[0], EQU_SLOT);
 			memcpy(pre_equ[1], equ[1], EQU_SLOT);
@@ -1522,6 +1545,11 @@ run_constructed_phase3(void)
 		teardown();
 	}
 
+	/* Stop before the next checkpoint can mask an already differing byte.
+	 * Destructors above still run, including on the failing input. */
+	if (fuzz_input)
+		return diff_failures != 0;
+
 	diff_eq_int("both session flavours were composed", sawV90 && sawV92,
 		    1, 0);
 	diff_eq_int("all composed progress calls ran", calls, 8, 0);
@@ -1533,6 +1561,7 @@ run_constructed_phase3(void)
 	return diff_end();
 }
 
+#ifndef DSPLIB_V90DEMPROG_FUZZ
 int
 main(void)
 {
@@ -1562,3 +1591,4 @@ main(void)
 
 	return rc;
 }
+#endif

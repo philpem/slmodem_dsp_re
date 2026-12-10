@@ -590,7 +590,7 @@ $(BUILD)/test/unit/t_dspmath.o: test/unit/t_dspmath.cxxflags
 # does not consult the register.  Finding F11359, issue #82.
 $(BUILD)/test/%: $(BUILD)/test/unit/%.o $(TESTHOST_OBJ) $(HARNESS_OBJ) $(REF)
 	@mkdir -p $(dir $@)
-	@$(PYTHON) tools/linkdiverge.py --test $* -- \
+	@$(PYTHON) tools/linkdiverge.py $(LINKDIVERGE_FLAGS) --test $* -- \
 	    $(CC) $(ARCH32) $(LDFLAGS) $(TESTLDFLAGS) -o $@ $^ -lm
 
 # The synthetic D302 fixture supplies its own backing storage. Keep every
@@ -999,6 +999,23 @@ params: | $(BUILD)
 # from.  See finding 192 and tools/debugcov.py.
 debugcov:
 	@$(PYTHON) tools/debugcov.py --summary
+
+# Coverage-guided component exploration; the period binary decides every
+# input. This is deliberately opt-in, and never replaces the period gate.
+FUZZ_ITERATIONS ?= 1000
+FUZZ_SEED ?= 1
+.PHONY: branchcov fuzz-build fuzz-control fuzz
+branchcov:
+	@$(PYTHON) tools/debugcov.py --summary --branches
+
+fuzz-build:
+	@$(PYTHON) tools/fuzz_v90.py build --negative-control
+
+fuzz-control: fuzz-build
+	@$(PYTHON) tools/fuzz_v90.py controls
+
+fuzz: fuzz-control
+	@$(PYTHON) tools/fuzz_v90.py run --iterations $(FUZZ_ITERATIONS) --seed $(FUZZ_SEED)
 
 # The prose half of the same job.  `offsets` holds the compiler to the
 # /* +0xNNN */ annotations; nothing at all held the `finding N` and `DN`

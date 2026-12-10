@@ -139,13 +139,23 @@ def tests():
 
 
 def build():
+    import branchcov
+    fingerprint = branchcov.input_fingerprint()
     targets = ["%s/test/%s" % (BUILD, t) for t in tests()]
-    r = subprocess.run(["make", "-j8", "BUILD=" + BUILD, "CFLAGS=" + COV,
-                        "LDFLAGS=" + LD] + targets,
+    r = subprocess.run(["make", "-k", "-j8", "BUILD=" + BUILD, "CFLAGS=" + COV,
+                        "LDFLAGS=" + LD,
+                        "LINKDIVERGE_FLAGS=--instrumented"] + targets,
                        capture_output=True, text=True)
+    with open(os.path.join(BUILD, "build.log"), "w") as f:
+        f.write(r.stdout + r.stderr)
+    if fingerprint != branchcov.input_fingerprint():
+        sys.exit('coverage inputs changed during build; rerun before measuring')
+    with open(os.path.join(BUILD, "build-inputs.json"), "w") as f:
+        json.dump(dict(input_fingerprint=fingerprint, build_exit=r.returncode), f)
     if r.returncode != 0:
-        sys.exit("instrumented build failed:\n" + r.stdout[-4000:] + r.stderr[-4000:])
-    return targets
+        print("instrumented build failed; available binaries will be measured, "
+              "but this run cannot pass. See %s/build.log" % BUILD)
+    return targets, r.returncode
 
 
 def gcc_diverges():
@@ -167,12 +177,47 @@ def gcc_diverges():
 
 
 def run(targets):
+    import branchcov
+    with open(os.path.join(BUILD, "build-inputs.json")) as f:
+        build_info = json.load(f)
+    fingerprint = branchcov.input_fingerprint()
+    if build_info['input_fingerprint'] != fingerprint:
+        sys.exit('coverage build inputs changed; drop --no-build')
     for f in glob.glob("%s/**/*.gcda" % BUILD, recursive=True):
         os.unlink(f)                        # counts must not carry over
     excused = gcc_diverges()
-    bad = [t for t in targets
-           if subprocess.run([t], capture_output=True).returncode != 0
-           and os.path.basename(t) not in excused]
+    import linkdiverge
+    links = linkdiverge.load()
+    bad, passed, declared, missing, unbuilt = [], [], [], [], []
+    logdir = os.path.join(BUILD, "run-logs")
+    os.makedirs(logdir, exist_ok=True)
+    for t in targets:
+        name = os.path.basename(t)
+        if not os.path.exists(t):
+            if name not in links:
+                unbuilt.append(name)
+            else:
+                missing.append(name)
+        else:
+            result = subprocess.run([t], capture_output=True)
+            with open(os.path.join(logdir, name + ".log"), "wb") as f:
+                f.write(result.stdout + result.stderr)
+                f.write(("\nexit status: %d\n" % result.returncode).encode())
+            if result.returncode == 0:
+                passed.append(name)
+            elif name in excused:
+                declared.append(name)
+            else:
+                bad.append(name)
+    print("instrumented differential: %d passed, %d declared nonzero, "
+          "%d unexpected nonzero, %d link-excused, %d unbuilt / %d fixtures"
+          % (len(passed), len(declared), len(bad), len(missing), len(unbuilt), len(targets)))
+    if declared:
+        print("  declared nonzero: " + " ".join(declared))
+    if missing:
+        print("  link-excused: " + " ".join(missing))
+    if unbuilt:
+        print("  unbuilt without declaration: " + " ".join(unbuilt))
     if bad:
         #
         # THIS one is fatal, and it is the only thing here that is -- for the
@@ -183,9 +228,21 @@ def run(targets):
         # not have.  Finding F192 records that instrumentation costs nothing
         # under these flags, and this is where that stops being true.
         #
-        sys.exit("  %d instrumented test(s) disagree with the blob: %s\n"
+        print("  %d instrumented test(s) disagree with the blob: %s\n"
                  "  See finding F192."
                  % (len(bad), " ".join(os.path.basename(b) for b in bad)))
+    if not passed and not declared and not bad:
+        sys.exit("zero instrumented executables ran; refusing empty measurement")
+    with open(os.path.join(BUILD, "run.json"), "w") as f:
+        json.dump(dict(passed=passed, declared_nonzero=declared,
+                       unexpected_nonzero=bad, link_excused=missing,
+                       unbuilt=unbuilt, expected=len(targets),
+                       input_fingerprint=fingerprint,
+                       build_exit=build_info['build_exit']), f, indent=2)
+        f.write("\n")
+    if fingerprint != branchcov.input_fingerprint():
+        sys.exit('coverage inputs changed during execution; rerun before measuring')
+    return len(bad) + len(unbuilt) + int(bool(build_info['build_exit']))
 
 
 #
@@ -520,11 +577,17 @@ def main():
               "carry an anchored site" % (full, gap, hdr, no, fold, n))
         return 0
     if "--no-build" not in sys.argv:
-        run(build())
+        targets, build_failure = build()
+        failures = run(targets) + int(bool(build_failure))
     elif not glob.glob("%s/test/t_*" % BUILD):
         sys.exit("no %s tree to reuse -- drop --no-build" % BUILD)
     else:
-        run(sorted(glob.glob("%s/test/t_*" % BUILD)))
+        failures = run(["%s/test/%s" % (BUILD, t) for t in tests()])
+
+    if "--branches" in sys.argv:
+        import branchcov
+        branchcov.report(BUILD, "ref/slmodemd/dsplibs.o",
+                         os.path.join(BUILD, "branches.json"))
 
     summary = "--summary" in sys.argv
     #
@@ -625,10 +688,11 @@ def main():
         # REFUSES if the file is missing, so the boundary cannot pronounce on
         # a tier that measured nothing.  Written last, after every guard.
         #
-        with open(COUNTS, "w") as f:
-            f.write("measured: %d/%d src/ lines over %d file(s), %d debug "
-                    "sites, %d anchored deviation sites\n"
-                    % (ex, tot, files, sites, dr + dd + df))
+        if not failures:
+            with open(COUNTS, "w") as f:
+                f.write("measured: %d/%d src/ lines over %d file(s), %d debug "
+                        "sites, %d anchored deviation sites\n"
+                        % (ex, tot, files, sites, dr + dd + df))
     else:
         print("  %d of %d dsplibs_debug_printf call sites never execute, over "
               "%d file(s) with coverage data" % (dead, sites, files))
@@ -639,7 +703,7 @@ def main():
     # of retiring these, and a gate that fails from the first run is a gate
     # somebody turns off.  Compare the count against the last one instead.
     #
-    return 0
+    return int(bool(failures))
 
 
 if __name__ == "__main__":

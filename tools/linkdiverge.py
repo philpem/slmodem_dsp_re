@@ -127,6 +127,10 @@ def cmd_link(reg, args):
 
     if r.returncode == 0:
         if entry:
+            if args.instrumented:
+                print("  LINK-AVAILABLE %s: instrumented build links; ordinary "
+                      "modern declaration unchanged." % args.test)
+                return 0
             print("  STALE  %s is declared link-excused in "
                   "tools/linkdiverge.json and now LINKS." % args.test)
             print("         Delete the entry.  If the reason expired, say so "
@@ -239,6 +243,9 @@ def main():
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--run", metavar="TEST")
     ap.add_argument("--test", metavar="TEST")
+    ap.add_argument("--instrumented", action="store_true",
+                    help="successful instrumented links do not invalidate the "
+                         "ordinary modern build's declaration")
     ap.add_argument("--build", default="build")
     ap.add_argument("--counts", metavar="PATH",
                     help="write the --check summary line here")
