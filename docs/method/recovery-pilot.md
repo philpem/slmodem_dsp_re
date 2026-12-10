@@ -273,6 +273,13 @@ captures and preserve input manifests for multi-file experiments.
 
 ## Priorities after this pilot
 
+The [six-step follow-up wave](../six-step-recovery-wave.md) implements bounded
+entry-memory owner paths and explicit pseudo-register def/use diagnostics,
+tests a V.34 continuation domain, and inventories final-object debt. These
+extensions leave post-call owner epochs, CFG/table coverage and global/reload
+observation open. Its control and coverage counts are separate from this
+pilot's source-recovery census.
+
 1. Use the full-TU checker and ledger for every candidate batch. Preserve failed
    component cells and test supported combinations before dismissing them.
    Stable input snapshots and freshness checks prevent wasted or false results.

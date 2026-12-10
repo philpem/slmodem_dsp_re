@@ -23,14 +23,27 @@ it.
    many targets are already closed or parked with a named discriminator.
 3. `docs/method/refinement.md` is the **Playbook** (levers; numbering is not
    contiguous — `grep -n "^#\{2,3\} Lever"` before adding one, and take the next
-   free number). Levers 28-43 are worked derivations; start there.
+   free number). Levers 28-50 are the current era's derivations -- the `setcc` family (28-43),
+   the epilogue/`ret`-count axis (47) and the prologue save-form step function
+   (50) have each recovered functions recently. Start there.
 4. The extracted GCC 3.4.2 source is at
    `/tmp/opencode/gccsrc/gcc-3.4.2/gcc/` (`ifcvt.c`, `i386.c`, `fold-const.c`,
    `global.c`, `local-alloc.c`, `predict.c`, `bb-reorder.c`, `recog.c`,
-   `loop-unswitch.c`, `regmove.c`, `cfgcleanup.c`). Read it, do not guess.
+   `loop-unswitch.c`, `loop-unroll.c`, `regmove.c`, `regrename.c`,
+   `cfgcleanup.c`, `sibcall.c`, `stmt.c`, `optabs.c`, `cse.c`,
+   `haifa-sched.c`). Read it, do not guess. (`config/i386/i386.md` is NOT in
+   the extracted tree -- an `ashrsi3_31`-class pattern can only be described
+   by its two observed outputs.)
 
 Do NOT read, search, import or reference anything under `re/` — it belongs to
 another effort.
+
+**Prompt hygiene (owner's instruction, 2026-11-19):** THIS file is the tracked
+starting prompt — keep it updated as the method changes. HANDOVER prompts (e.g.
+`.opencode/prompts/handover-<date>.md`) are EPHEMERAL: leave them untracked and
+never stage them. `scratch/` is gitignored, so the handover log is local-only;
+that is why the standing method lives here and the per-session state lives in
+the log.
 
 ## 1. Method gate — DERIVE, DO NOT ENUMERATE
 
@@ -81,10 +94,25 @@ Useful apparatus (each honours the real per-TU build):
   `longest contiguous instruction run: N / M`, candidate count)
 - reference bytes: `objdump -d --disassemble=<symbol> ref/slmodemd/dsplibs.o`
   (if the output starts with section headers the symbol was not found)
+- **promoted tools** (`tools/toolchain/`, documented in `docs/method/tools.md`):
+  `variant_run.py` (the sweep harness above), `verify_report.py` (batch
+  verification), `whoelse.py <census.json> <sym>` / `--rank` (which EXACT
+  symbol already emits a window we lack -- where to go READ a solved idiom)
 - screens (gitignored, `scratch/cd/`): `setcc.py <census.json>` (read the SIGN: a
   NEGATIVE `d` means the object masks where we branch; POSITIVE the reverse),
-  `cfgdiff.py <census.json> [all]` (branch-class/CFG), `whatdiff.py <sym>`,
-  `align.py <sym>`, `onerow.py`
+  `cfgdiff.py <census.json> [all]` (branch-class/CFG),
+  **`missrank.py <census.json> [--top N] [--raw]` -- the lever-2 queue: each
+  short row's LARGEST contiguous reference-only block. Its stack-displacement
+  masking is ON by default and is what makes it usable (canonical keeps the
+  displacement, so a frame difference makes every stack slot look missing;
+  `--raw` disables). A reported block can be a REPLACE or a DELETE -- check
+  which before working it**, `loop16.py` (the 16-bit counter FORM),
+  `retcount.py` (the `ret`-count axis), `prologue.py` (push vs mov-save --
+  classify on the FORM only; it can false-positive on the saved-register SET),
+  `unrolled.py` (straight-line reference bodies), `bigmiss.py <SYM> <obj>`
+  (largest ref-only runs), `framesize.py` (displacement suspects vs genuine
+  short bodies -- run it BEFORE trusting a `whatdiff` list),
+  `whatdiff.py <sym>`, `align.py <sym>`, `onerow.py`, `errdist.py`
 - per-pass dumps of OUR build: `docker run --rm --platform linux/386 -v "$PWD:/src:ro" -v "/tmp/opencode/<dir>:/out" -w /out ghcr.io/philpem/gcc-3.4.2-gentoo2005-docker:latest gcc -c <period flags> -da -o /out/x.o /src/<file>` (dumps land as `<file>.c.<NN>.<pass>`; `-fdump-rtl-all` does not exist in 3.4). The ORIGINAL's intermediate RTL is unrecoverable — the compiler source plus the final bytes are the evidence.
 
 ## 2. Choose a batch
@@ -143,6 +171,13 @@ tree (this has happened repeatedly). After every dispatch:
 - `python3 tools/refcheck.py` must pass, and `git diff --check` must be clean
   (use TAB-indented code blocks in docs — a 4-space Markdown indent wrapping
   tab-indented C trips "space before tab in indent").
+- The link-selected measurement needs fresh inputs: `make partial-link` first
+  (it writes `build/tc_repro/`), and `byteident` refuses a stale tree with
+  "Run: make tc" — a stale object or a comment-only edit is the usual cause.
+- CI-equivalent checks before concluding: `python3 tools/ci/test_docs_audit.py`
+  and `python3 tools/ci/link_selected_check.py`. A local docs audit CANNOT see
+  a link to an UNTRACKED file (it is on disk here) — simulate CI by resolving
+  every TRACKED `.md`'s links against the tracked set.
 
 ## 6. Hard rules
 
